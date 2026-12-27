@@ -1,0 +1,177 @@
+// Reads the `## Agent hosts` table and returns the route declared for one role
+// binding, or a specific reason to stop. The result only describes the table.
+
+const BINDINGS = [
+  "planner",
+  "reviewer.plan",
+  "arbiter.plan",
+  "implementer",
+  "reviewer.implementation",
+  "arbiter.implementation",
+];
+
+const COLUMNS = { binding: "binding", host: "host", context: "client context", model: "model", effort: "effort" };
+
+/**
+ * The whole table is validated, not only the requested row. When several checks
+ * fail, the first one in the order below is returned, whatever the row order.
+ *
+ * @param {string} tableText Markdown text that contains the `## Agent hosts` section.
+ * @param {{ context: string, binding: string }} request Expected client context and exact role binding.
+ * @returns {{ ok: true, route: { binding: string, host: string, context: string, model: string, effort: string } }
+ *   | { ok: false, reason: string, message: string }}
+ */
+export function checkRoute(tableText, request) {
+  const { context, binding } = request ?? {};
+
+  if (isBlank(context)) return stop("expected-context-missing", "No expected client context was given.");
+  if (isBlank(binding)) return stop("binding-missing", "No role binding was requested.");
+  if (!BINDINGS.includes(binding)) {
+    return stop("binding-unknown", `The requested binding "${binding}" is not one of: ${BINDINGS.join(", ")}.`);
+  }
+
+  const sections = findSections(tableText);
+  const tables = sections.flatMap(findTables);
+  if (sections.length === 0) return stop("table-missing", 'The text has no "## Agent hosts" section.');
+  if (!tables.some((table) => table.rows.length > 0)) {
+    return stop("table-missing", 'The "## Agent hosts" section has no table with rows.');
+  }
+
+  if (sections.length > 1) {
+    return stop("table-invalid", `The text has ${sections.length} "## Agent hosts" sections; expected one.`);
+  }
+  if (tables.length > 1) {
+    return stop("table-invalid", `The "## Agent hosts" section has ${tables.length} tables; expected one.`);
+  }
+  const problem = findTableProblem(tables[0]);
+  if (problem) return stop("table-invalid", problem);
+
+  const routes = readRoutes(tables[0]);
+
+  const unknown = routes.find((route) => !BINDINGS.includes(route.binding));
+  if (unknown) {
+    return stop("table-binding-unknown", `The table declares "${unknown.binding}", which is not one of: ${BINDINGS.join(", ")}.`);
+  }
+
+  const duplicate = routes.find((route, i) => routes.findIndex((other) => other.binding === route.binding) !== i);
+  if (duplicate) return stop("binding-duplicate", `The table declares "${duplicate.binding}" more than once.`);
+
+  const withoutContext = routes.find((route) => route.context === "");
+  if (withoutContext) return stop("context-missing", `The row for "${withoutContext.binding}" has no client context.`);
+
+  const contexts = [...new Set(routes.map((route) => route.context))];
+  if (contexts.length > 1) {
+    return stop("context-mixed", `The table declares more than one client context: ${contexts.map((c) => `"${c}"`).join(", ")}.`);
+  }
+  if (contexts[0] !== context) {
+    return stop("context-mismatch", `The table declares client context "${contexts[0]}", not the expected "${context}".`);
+  }
+
+  const route = routes.find((candidate) => candidate.binding === binding);
+  if (!route) return stop("binding-not-declared", `The table has no row for "${binding}".`);
+
+  return { ok: true, route };
+}
+
+function stop(reason, message) {
+  return { ok: false, reason, message };
+}
+
+function isBlank(value) {
+  return typeof value !== "string" || value.trim() === "";
+}
+
+// Each section is the list of lines below its heading, up to the next heading of the same or a higher level.
+function findSections(text) {
+  const sections = [];
+  let current = null;
+  for (const line of typeof text === "string" ? blankCodeBlocks(text.split(/\r?\n/)) : []) {
+    if (/^## Agent hosts(\s+#+)?\s*$/.test(line)) sections.push((current = []));
+    else if (/^##?(\s|$)/.test(line)) current = null;
+    else current?.push(line);
+  }
+  return sections;
+}
+
+// Code, fenced or indented by four columns, is an example and not a declaration.
+// Its lines become blank rather than disappear, so the tables around it stay
+// separate. As in Markdown, a fence closes with at least as many of the same
+// character, or at the end of the text.
+function blankCodeBlocks(lines) {
+  let fence = null;
+  return lines.map((line) => {
+    if (fence) {
+      const closing = line.match(/^ {0,3}(`{3,}|~{3,})\s*$/)?.[1];
+      if (closing?.startsWith(fence)) fence = null;
+      return "";
+    }
+    fence = line.match(/^ {0,3}(`{3,}(?=[^`]*$)|~{3,})/)?.[1] ?? null;
+    const indented = /^( {4}| {0,3}\t)/.test(line);
+    return fence || indented ? "" : line;
+  });
+}
+
+// A table is a run of consecutive lines with pipes. Outer pipes are optional in
+// Markdown, so a run without them counts only when it has a delimiter row; this
+// keeps prose that merely contains a pipe from being read as a table.
+function findTables(lines) {
+  const runs = [[]];
+  for (const line of lines.map((l) => l.trim())) {
+    if (line.includes("|")) runs.at(-1).push(line);
+    else if (runs.at(-1).length > 0) runs.push([]);
+  }
+  return runs
+    .filter((run) => run.some((line) => line.startsWith("|") || isDelimiter(splitCells(line))))
+    .map((run) => {
+      const [header, ...rest] = run.map(splitCells);
+      const delimiter = rest.length > 0 && isDelimiter(rest[0]) ? rest[0] : null;
+      return { header, delimiter, rows: delimiter ? rest.slice(1) : rest };
+    });
+}
+
+// An escaped pipe (`\|`) is cell content, not a separator.
+function splitCells(line) {
+  return line
+    .replace(/^\||(?<!\\)\|$/g, "")
+    .split(/(?<!\\)\|/)
+    .map((cell) => cell.trim().replace(/^`|`$/g, "").trim().replaceAll("\\|", "|"));
+}
+
+function isDelimiter(cells) {
+  return cells.every((cell) => /^:?-+:?$/.test(cell));
+}
+
+function columnNames(table) {
+  return table.header.map((cell) => cell.toLowerCase());
+}
+
+function findTableProblem(table) {
+  const names = columnNames(table);
+  for (const column of Object.values(COLUMNS)) {
+    const count = names.filter((name) => name === column).length;
+    if (count === 0) return `The table has no "${column}" column.`;
+    if (count > 1) return `The table has ${count} "${column}" columns; expected one.`;
+  }
+
+  if (!table.delimiter) return "The table has no delimiter row below its header.";
+  for (const row of [table.delimiter, ...table.rows]) {
+    if (row.length !== names.length) {
+      return `The row "${row.join(" | ")}" has ${row.length} cells; the header has ${names.length}.`;
+    }
+  }
+
+  // An empty client context has its own reason, so it is not reported here.
+  for (const row of table.rows) {
+    for (const column of [COLUMNS.binding, COLUMNS.host, COLUMNS.model, COLUMNS.effort]) {
+      if (row[names.indexOf(column)] === "") return `The row "${row.join(" | ")}" has an empty "${column}" cell.`;
+    }
+  }
+  return null;
+}
+
+function readRoutes(table) {
+  const names = columnNames(table);
+  return table.rows.map((row) =>
+    Object.fromEntries(Object.entries(COLUMNS).map(([field, column]) => [field, row[names.indexOf(column)]])),
+  );
+}
