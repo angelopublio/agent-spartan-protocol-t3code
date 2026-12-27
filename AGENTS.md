@@ -12,6 +12,7 @@ This repository connects the [Agent Spartan Protocol](https://github.com/angelop
 - Keep machine paths, account details, credentials, and task content out of this repository. It is public.
 - Commit, push, open a pull request, or merge only when the human asks for it.
 - Create and edit files with the host's file-editing tool, not with shell commands.
+- Read files with the host's file-reading tool when it has one, not with shell commands.
 
 ## Agent hosts
 
