@@ -11,6 +11,7 @@ This repository connects the [Agent Spartan Protocol](https://github.com/angelop
 
 - Keep machine paths, account details, credentials, and task content out of this repository. It is public.
 - Commit, push, open a pull request, or merge only when the human asks for it.
+- Create and edit files with the host's file-editing tool, not with shell commands.
 
 ## Agent hosts
 
@@ -28,6 +29,6 @@ No arbiter is bound. When a phase reaches its review limit with changes still re
 ## Spartan tasks
 
 Storage: external
-Review cycles: 2
+Review cycles: 3
 
 Task files are written in English and live outside this repository, in the folder set by the local Git setting `spartan.opsRoot`. If it is not set, stop and ask the human.
