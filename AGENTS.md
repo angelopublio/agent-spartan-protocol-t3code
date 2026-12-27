@@ -20,12 +20,13 @@ This repository connects the [Agent Spartan Protocol](https://github.com/angelop
 | --- | --- | --- | --- | --- |
 | planner | Claude Code | personal | claude-opus-5-6 | high |
 | reviewer.plan | Codex | personal | gpt-6.3-astra | medium |
+| arbiter.plan | Antigravity | personal | gemini-4-neon | high |
 | implementer | Claude Code | personal | claude-opus-5-6 | high |
 | reviewer.implementation | Codex | personal | gpt-6.3-astra | medium |
 
 `personal` is an alias for a sign-in prepared outside this repository. It is not an account or a credential.
 
-No arbiter is bound. When a phase reaches its review limit with changes still requested, stop for the human.
+No arbiter is bound for the implementation. When the implementation reaches its review limit with changes still requested, stop for the human.
 
 ## Spartan tasks
 
