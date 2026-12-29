@@ -16,7 +16,7 @@ This repository connects the [Agent Spartan Protocol](https://github.com/angelop
 
 ## Agent hosts
 
-| Binding | Host | Client context | Model | Effort |
+| Binding | Host | Account profile | Model | Effort |
 | --- | --- | --- | --- | --- |
 | planner | Claude Code | personal | claude-opus-5-6 | high |
 | reviewer.plan | Codex | personal | gpt-6.3-astra | medium |
@@ -25,7 +25,7 @@ This repository connects the [Agent Spartan Protocol](https://github.com/angelop
 | reviewer.implementation | Codex | personal | gpt-6.3-astra | medium |
 | arbiter.implementation | Grok Build | personal | grok-4.7 | high |
 
-`personal` is an alias for a sign-in prepared outside this repository. It is not an account or a credential.
+`personal` is an account profile alias resolved outside this repository. It is not an account or a credential.
 
 The implementation review workflow never starts an arbiter. When the implementation reaches its review limit with changes still requested, the workflow stops for the human, who decides whether to start the arbitration with the bound arbiter.
 

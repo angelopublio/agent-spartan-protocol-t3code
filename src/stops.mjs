@@ -1,5 +1,7 @@
 // Every reason a run stops for, with what the human does about it. The README lists the same codes.
 
+import { formatProfileNote } from "./account-profiles.mjs";
+
 // The two ways on after a stop. A new run goes on only from the task and the code as the workflow left them.
 const BY_HAND_WAY = "finish the round by hand, clear the block and issue the handoff of the next review.";
 const FINISH = `${BY_HAND_WAY} After an approval, complete the task instead.`;
@@ -9,6 +11,8 @@ const WAYS = `Start a new run if a review is pending, or if neither the task nor
 const NEXT_STEPS = {
   settings: "Correct the setting or the input named above and start a new run.",
   route: "Correct the `## Agent hosts` table and start a new run.",
+  "account-profile": "Correct the account profiles registry (~/.spartan-account-profiles/profiles.json) or the selected profile name, and start a new run.",
+  "account-profile-changed": `Restore the original account profile and required provider mappings for this task before starting a new run, or reconcile and ${FINISH} ${SEE}`,
   task: `Check the task's \`status\` and \`task_type\`. Only an active implementation task is conducted. If the task is blocked, decide, ${FINISH} ${SEE}`,
   entries: "Correct or restore the headings of `## Review`, the limit records or the frontmatter by hand, then start a new run.",
   handoff: "Correct the handoff in the task file, so that its copies agree with the frontmatter and the table, then start a new run.",
@@ -52,12 +56,14 @@ export const addNotes = ({ stop: stopped }, ...notes) => ({ stop: { ...stopped, 
  * What the human reads: the task, the handoff, the reason, how things were left and the next step.
  * `command` starts again after T3 Code interrupted an agent. With `byHand`, no new run can go on.
  */
-export function stopMessage(task, { code, reason, handoff, notes = [], command = null, byHand = false }) {
+export function stopMessage(task, { code, reason, handoff, notes = [], command = null, byHand = false, profile = null }) {
   const about = handoff ? `Task ${task}, ${handoff}` : `Task ${task}`;
   // T3 Code cuts the text of a run at 2,000 characters, and the next step must survive the cut.
   const cut = (text, length) => (text.length > length ? `${text.slice(0, length)}…` : text);
-  const said = `${about}: stopped (${code}). ${cut(reason, 900)}`;
+  const said = `${about}: stopped (${code}). ${cut(reason, 850)}`;
+  const profileLine = profile ? cut(formatProfileNote(profile), 200) : "";
   const next = `Next step: ${byHand ? BY_HAND : `${NEXT_STEPS[code]}${command ? ` Command: ${command}` : ""}`}`;
-  const room = Math.max(0, Math.min(500, 1990 - said.length - next.length));
-  return [said, cut(notes.join(" "), room), next].filter(Boolean).join(" ");
+  const used = said.length + next.length + (profileLine ? profileLine.length + 1 : 0);
+  const room = Math.max(0, Math.min(500, 1990 - used));
+  return [said, profileLine, cut(notes.join(" "), room), next].filter(Boolean).join(" ");
 }

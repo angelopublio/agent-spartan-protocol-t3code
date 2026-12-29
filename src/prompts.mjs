@@ -1,5 +1,6 @@
 // What the agents are told, and the names T3 Code shows.
 
+import { formatSource } from "./account-profiles.mjs";
 import { parseTask } from "./task-file.mjs";
 import { attribution, envelope, VENDORS } from "./task-text.mjs";
 
@@ -12,15 +13,16 @@ export function shortModel(kind, model) {
   return parts.join("-") || (model.startsWith(`${kind}-`) ? model.slice(kind.length + 1) : model);
 }
 
-export function threadTitle(action, route) {
+export function threadTitle(route) {
   const kind = KINDS[route.host];
-  return `${action === "review" ? "reviewer implementation" : "implementer"} (${kind} ${shortModel(kind, route.model)})`;
+  return `${route.binding} (${kind} ${shortModel(kind, route.model)})`;
 }
 
-export const stageName = ({ action, handoff, number, limit }) =>
-  `${handoff} ${action === "review" ? "reviewer-impl" : "implementer"} ${number} of ${limit}`;
+export const stageName = ({ handoff, number, limit }, route) =>
+  `${handoff} ${route.binding} ${number} of ${limit}`;
 
-export const runTitle = (task, id) => `sp-${task}${id ? ` ${id}` : ""}`;
+export const runTitle = (task, id, profile = null) =>
+  `sp-${task}${id ? ` ${id}` : ""}${profile ? ` [${profile.alias}, ${formatSource(profile.source)}]` : ""}`;
 
 const pendingPrompt = (text) => parseTask(text).envelope.prompt.text;
 

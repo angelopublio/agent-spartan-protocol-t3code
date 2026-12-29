@@ -112,7 +112,7 @@ describe("the implementer stopped, and T3 Code goes down around the write that s
 it("the implementer ended with DONE, and the write that was saved did not reach the task: a new run makes it", async (t) => {
   for (const [, changed] of CODE) {
     const result = await cut(t, { way: "a new run", point: "before task write 2", on: answers(summaryText("HX-004"), { changed }) });
-    assert.deepEqual(agentsIn(result.events), ["HX-005 reviewer-impl 2 of 3", "HX-006 implementer 2 of 3"]);
+    assert.deepEqual(agentsIn(result.events), ["HX-005 reviewer.implementation 2 of 3", "HX-006 implementer 2 of 3"]);
     await completes(result);
     assert.match(sectionText(await result.project.readTask(), "Work Completed"), /a count of 0 returns an empty list/);
   }
@@ -209,7 +209,7 @@ describe("the write that records a review", { concurrency: 8 }, () => {
           const result = await cut(t, { way, point, verdicts });
           await check(result);
           assert.equal(headingsOf(await result.project.readTask()).length, verdicts.length);
-          assert.ok(!result.events.includes("agent HX-004 reviewer-impl 1 of 3"), "the review is not repeated");
+          assert.ok(!result.events.includes("agent HX-004 reviewer.implementation 1 of 3"), "the review is not repeated");
         });
       }
     }

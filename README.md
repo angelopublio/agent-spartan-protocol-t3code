@@ -44,10 +44,50 @@ An agent can miss such a text, or be misled by it. These protections do not depe
 - **"Continue threads after restarts" off** in T3 Code (Settings, Maintenance), for all projects and for each one. It is on until you turn it off. With it on, T3 Code resumes an agent by itself after a crash, while the workflow decides, and two agents could change the same files. The run [checks this setting](#the-restart-setting) and does not start an agent while it is on.
 - Codex and Claude Code signed in to T3 Code, both with the Spartan skill. Claude Code must have Auto available.
 - A code repository with an `AGENTS.md` that has:
-  - an `## Agent hosts` table that binds `reviewer.implementation` to Codex and `implementer` to Claude Code;
+  - an `## Agent hosts` table with an `Account profile` column that binds `reviewer.implementation` to Codex and `implementer` to Claude Code;
   - `Review cycles: <number>` under `## Spartan tasks`.
+- An account profiles registry at `~/.spartan-account-profiles/profiles.json` mapping each profile alias to opaque T3 Code provider instance IDs for `Codex` and `Claude Code`.
 - The task files in a folder outside the code repository, the operations root, at `spartan/tasks/NNNN-<slug>.md`.
 - No Git submodule and no other repository inside the checkout, unless Git ignores it.
+
+### Account profiles
+
+An account profile is a set of accounts, such as your own Claude and ChatGPT plans. It keeps one project from spending the plan of another. Create as many as you need and name them as you like: for example `personal`, `work`, or one for a client whose project runs on their own subscription.
+
+Each project uses one profile as its default. The name is repeated in every row of the `Account profile` column of the `## Agent hosts` table. To make the project use another profile, change the name in the table.
+
+A run looks for the profile in this order:
+
+1. The name in the table.
+2. The default of the project, when the table has no name.
+3. The default of your machine, when the project has none. It is `personal`, unless you choose another.
+
+Each run shows the profile it uses and where the name came from. It stops when the name is not registered on your machine, or when the rows have different names.
+
+A run keeps the accounts it started with until it ends, even if you change the profile in the meantime. A new run of the same task stops before it starts if the profile or its accounts are not the same.
+
+The name is only an alias: it holds no account or credential. Anyone who can see your `AGENTS.md` can see the name, including in a public repository or a screenshot. To avoid revealing the name of a company or client, choose an alias that does not identify them.
+
+#### Profile setup and continuity
+
+- **Blank table column.** To use the project default or machine default instead of declaring a name in `AGENTS.md`, leave every cell of the `Account profile` column blank. Mixing blank and filled cells stops the run.
+- **Registry format.** Create `~/.spartan-account-profiles/profiles.json` outside the code repository and operations root. It must be a JSON object with `profiles` (required) and optional `default`, with no duplicate keys at any level (including JSON escape equivalents). Every other top-level key is rejected before any default is applied. Each alias under `profiles` maps exact host names to opaque T3 Code provider instance IDs. Both `Codex` and `Claude Code` must be mapped on the selected profile before any agent starts; unused hosts are not required. Omitting `default` selects the literal alias `personal`, which must also be registered when selected.
+
+  ```json
+  {
+    "default": "sample",
+    "profiles": {
+      "sample": {
+        "Codex": "<codex-id>",
+        "Claude Code": "<claude-id>"
+      }
+    }
+  }
+  ```
+
+- **Sign-in and reply verification.** Each run checks that each agent thread ran on the selected provider instance ID for its host, and never adopts a reply from a different or unverified provider (including during stop handling or cancellation). Local diagnostics may include provider IDs; keep real IDs out of public repositories. Verifying which sign-in each ID represents in T3 Code is up to the human operator; replacing a sign-in behind an unchanged ID is outside what the workflow can detect.
+- **One profile per task.** A run resolves the profile and required provider IDs once at entry inside the project queue and keeps that choice until it ends (existing checks on project files such as `AGENTS.md`, refs, limits and restart settings still apply during the run). On first workflow use — an eligible pending review with no existing workflow state or reply files for that task, including after a manual review — the workflow saves `.spartan-t3code/NNNN-account-profile.json` under the operations root with the relative task path, alias and a digest of the ordered required host/ID pairs. Every new run or restart resumption resolves current inputs once and compares them with that record before dispatching an agent or writing to the task or round state. Moving the same alias between sources (`table`, `project`, `machine`) while keeping the alias and required provider IDs unchanged is allowed between runs or on resumption and shows the new source. Unrelated edits to other profiles or unused hosts also pass.
+- **Run visibility.** The verified entry alias and source for a run are kept in `.spartan-t3code/NNNN-run.json` (keyed by run ID) so run titles, stops, completions and cancellations — including after a crash — report the selected profile and source, or `no profile selected` if cancelled before selection.
 
 ### Installation
 
@@ -61,29 +101,39 @@ An agent can miss such a text, or be misled by it. These protections do not depe
 
    Use a copy and not a link, so that a change to this repository never reaches a run that is going on. To update, wait until no run is going on, remove the `spartan-t3code` folder and copy it again.
 
-2. Make a folder named `review-1` for the reviewer's copy, inside a folder of its own. It must be outside the code repository, the operations root and the system's temporary folders. Its contents are replaced before each review.
+2. Create `~/.spartan-account-profiles/profiles.json` with your profile aliases and provider instance IDs from T3 Code, as shown above.
 
-3. Add two projects to T3 Code. The operations root goes only with the code, because the reviewer must not be able to write to it:
+3. Make a folder named `review-1` for the reviewer's copy, inside a folder of its own. It must be outside the code repository, the operations root and the system's temporary folders. Its contents are replaced before each review.
+
+4. Add two projects to T3 Code. The operations root goes only with the code, because the reviewer must not be able to write to it:
 
    ```sh
    t3 project add <code repository> --track <operations root>
    t3 project add <copies>/review-1
    ```
 
-4. In the code repository, set the local Git settings. A value in your user's Git configuration, or in any other scope, is not read:
+5. In the code repository, set the local Git settings. A value in your user's Git configuration, or in any other scope, is not read:
 
    | Setting | Value |
    | --- | --- |
    | `spartan.opsRoot` | The operations root, as an absolute path |
-   | `spartan.t3Context` | The client context of the `## Agent hosts` table |
-   | `spartan.t3Codex` | The id of the Codex provider in T3 Code |
-   | `spartan.t3Claude` | The id of the Claude provider in T3 Code |
    | `spartan.t3ReviewCopies` | The folder that holds `review-1`, as an absolute path |
+   | `spartan.t3AccountProfile` | Optional. Project default account profile alias, used only when every cell of the `Account profile` column in `AGENTS.md` is blank |
    | `spartan.t3Command` | Optional. The absolute path of the `t3` command, when the T3 Code server does not find it by name |
 
    ```sh
-   git config --local spartan.t3Context <context>
+   git config --local spartan.t3AccountProfile <alias>
    ```
+
+   The older settings `spartan.t3Context`, `spartan.t3Codex` and `spartan.t3Claude` are no longer read and cannot select an account.
+
+### Upgrading from Client context
+
+1. Pause new runs. Finish or retire active runs and pending recoveries under the older installation, preserving their task and state files. Never replay older step keys or infer earlier accounts from a new registry.
+2. Verify the existing provider instance IDs in T3 Code and create `~/.spartan-account-profiles/profiles.json` before removing older Git settings. Keep a private backup for rollback.
+3. Replace the entire copy under `~/.t3/workflows/spartan-t3code` and confirm `~/.t3/workflows/spartan-implementation-review.mjs` loads it.
+4. While runs remain paused, rename the `Client context` column in each project's `AGENTS.md` to `Account profile` (or leave every cell blank and set `spartan.t3AccountProfile` locally), and unset `spartan.t3Context`, `spartan.t3Codex` and `spartan.t3Claude`.
+5. Verify the resolved alias, displayed source and provider mappings on a test task before resuming normal use. If anything fails, keep runs paused and restore the previous workflow copy, settings and tables together.
 
 ### Start a run
 
@@ -95,7 +145,7 @@ t3 workflow start spartan-implementation-review \
 
 Add `"confirmedLimit": 5` to the input when the task records a change of a review limit. It is the latest implementation limit, and giving it says that the change is yours. When that limit is `manual`, add `"confirmedLimit": "manual"`. Under a manual limit, the run still records a stored reply, and makes the closing round if that reply is `APPROVED`. It starts no new review and no correction.
 
-The run shows as `sp-0002 <task id>`. Each agent also has a small run of its own, because a run cannot see that its agent is waiting for an approval, but it can watch and cancel another run. Do not start, resume or cancel those yourself: cancel the main run instead.
+Once the account profile is verified, the run shows as `sp-0002 <task id> [<alias>, <source>]` (or `sp-0002 [<alias>, <source>]` when `id` is absent or blank). Before selection, or when selection fails, the title omits the profile suffix. Each agent also has a small run of its own, whose stage and thread titles use the exact route binding (`reviewer.implementation` or `implementer`), because a run cannot see that its agent is waiting for an approval, but it can watch and cancel another run. Do not start, resume or cancel those yourself: cancel the main run instead.
 
 While a run goes on, leave the task and the code alone. The one change allowed is a new limit during a review, as below. Runs on the same repository, worktrees included, go one at a time.
 
@@ -225,8 +275,10 @@ In the table, "way 1 or 2" is the choice between the two ways above, and "way 2"
 
 | Code | Why | What to do |
 | --- | --- | --- |
-| `settings` | The input, a local setting or a folder is wrong, a path is not absolute, or "Continue threads after restarts" is on or cannot be read | Correct it, or turn that setting off |
-| `route` | The `## Agent hosts` table does not give both supported routes | Correct the table |
+| `settings` | The input, a local setting (including a blank, duplicate or unreadable `spartan.t3AccountProfile`) or a folder is wrong, a path is not absolute, or "Continue threads after restarts" is on or cannot be read | Correct it, or turn that setting off |
+| `route` | The `## Agent hosts` table is missing or invalid, uses the obsolete `Client context` column, has incomplete or mixed `Account profile` cells, or does not give both supported routes | Correct the table |
+| `account-profile` | `~/.spartan-account-profiles/profiles.json` is missing, unreadable, malformed, has duplicate keys or has an unsupported top-level key; the selected alias is not registered; or a required host (`Codex` or `Claude Code`) is missing from that profile | Correct the registry or the selected profile name, then start a new run |
+| `account-profile-changed` | The task is already bound to another alias or different required provider mappings, or `.spartan-t3code/NNNN-account-profile.json` is invalid, belongs to another task path or is missing alongside existing workflow state or replies | Restore the original alias and required mappings before starting a new run, or reconcile and finish the round by hand (way 2) |
 | `task` | The task is not an active implementation task | Check `status` and `task_type`. If the task is blocked, way 2 |
 | `entries` | A Review heading, a limit record or the frontmatter cannot be read, contradicts the others, or an earlier one is gone | Correct or restore it by hand |
 | `handoff` | The pending handoff is not a review, its copies disagree, a line of it is not in its form or is there twice, or an accepted handoff is still in the task | Correct the handoff |
@@ -244,7 +296,7 @@ In the table, "way 1 or 2" is the choice between the two ways above, and "way 2"
 | `unfinished` | The summary of a correction is not valid, or the closing round did not end in one of its three ways | Read the thread, then way 2 |
 | `refs-changed` | `HEAD` or a Git ref changed during an implementer's round | Look at the commits and the refs, then way 1 or 2 |
 | `request` | An agent asked for an approval or an answer, also when T3 Code says that it ended. Nobody answered | Read it in the thread, and allow it in advance or do it yourself. Then way 1 or 2 |
-| `mode` | The thread has another permission mode or model, or Auto is not available | Check the thread and the account, then way 1 or 2 |
+| `mode` | The thread used a different provider instance, permission mode or model than expected, or Auto is not available | Check the thread and the account, then way 1 or 2 |
 | `second-try` | The agent's turn died and T3 Code tried again by itself | Check what each try changed, then way 1 or 2 |
 | `agent-failed` | A usage limit, a time limit or another failure of the agent | Read the thread, then way 1 or 2 |
 | `interrupted` | T3 Code went down with an agent at work, and its result was not saved | Read the agent's conversation and deal with what it asks, then way 1 or 2 |
@@ -322,14 +374,16 @@ T3 Code's own refs, under `refs/t3/` and `refs/t3code/`, are left out. Neither a
 ```js
 import { checkRoute } from "./src/route-check.mjs";
 
-const result = checkRoute(agentsText, { context: "personal", binding: "reviewer.plan" });
-// { ok: true, route: { binding, host, context, model, effort } }
-// { ok: false, reason: "context-mismatch", message: "..." }
+const result = checkRoute(agentsText, { binding: "reviewer.plan" });
+// { ok: true, route: { binding, host, accountProfile, model, effort } }
+// { ok: false, reason: "account-profile-mixed", message: "..." }
 ```
+
+The table must have one `Account profile` column. The obsolete `Client context` column is rejected with an instruction to rename or remove it, and a request that passes the obsolete `context` option fails with `context-unsupported`. Every cell of `Account profile` must either repeat the exact same name or all be blank (which returns `accountProfile: null`).
 
 The check recognizes headings written with `##`, with or without a closing `##`, and ignores fenced and indented code blocks; other ways of writing the heading or the table are a known limitation and may go unnoticed.
 
-The bindings are `planner`, `reviewer.plan`, `arbiter.plan`, `implementer`, `reviewer.implementation` and `arbiter.implementation`. Bindings and contexts must match exactly.
+The bindings are `planner`, `reviewer.plan`, `arbiter.plan`, `implementer`, `reviewer.implementation` and `arbiter.implementation`. Bindings and account profile names must match exactly.
 
 A returned route only repeats what the table declares. It does not grant authority, and it does not prove that the host is signed in, that the model or effort is available, or that a read-only role is actually sandboxed.
 

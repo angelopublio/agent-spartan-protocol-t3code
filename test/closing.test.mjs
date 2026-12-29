@@ -10,7 +10,7 @@ import { recordReview } from "../src/task-text.mjs";
 import { complete, setFields } from "./support/agents.mjs";
 import { addDecision, agentsFile, envelope, replyText, TASK_PATH, taskText } from "./support/project.mjs";
 
-const project = readProject(agentsFile(), "example");
+const project = readProject(agentsFile());
 const CODE = { head: "main 1", refs: "1", index: "1", tracked: "1", untracked: "1" };
 const APPROVAL = replyText("HX-004", "APPROVED");
 const ask = (text, state = null) =>

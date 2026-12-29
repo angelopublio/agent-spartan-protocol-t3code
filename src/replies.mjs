@@ -122,20 +122,22 @@ export async function namesIn(folder) {
 }
 
 // The file is written under another name first and then linked, because a link never replaces an
-// existing file and never shows a partial one. The draft stays out of the task's folder, so a
-// crash between the two leaves that folder as it was. A crash after the link leaves the draft as a
-// second name of the stored reply, so every draft is a new file and no earlier one is written to.
-async function createWhole(folder, name, text) {
+// existing file and never shows a partial one. The draft stays in `draftDir` (by default the
+// target folder's parent), so a crash between the two leaves the target folder as it was. A crash
+// after the link leaves the draft as a second name of the stored file, so every draft is a new
+// file and no earlier one is written to.
+export async function createWhole(folder, name, text, { draftDir = path.dirname(folder) } = {}) {
   await mkdir(folder, { recursive: true });
+  await mkdir(draftDir, { recursive: true });
   const target = path.join(folder, name);
-  const draft = path.join(path.dirname(folder), `.draft-${path.basename(folder)}-${randomUUID()}`);
+  const draft = path.join(draftDir, `.draft-${path.basename(folder)}-${randomUUID()}`);
   await writeFile(draft, text, { flag: "wx" });
   try {
     await link(draft, target);
     return true;
   } catch (error) {
     if (error.code !== "EEXIST") throw error;
-    // The same text is the same reply: a step cut by a crash runs again.
+    // The same text is the same file: a step cut by a crash runs again.
     return (await readFile(target, "utf8")) === text;
   } finally {
     await rm(draft, { force: true });

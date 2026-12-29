@@ -13,7 +13,7 @@ import { closingPrompt } from "../src/task-text.mjs";
 import { setFields } from "./support/agents.mjs";
 import { addDecision, agentsFile, envelope, FREEZE, limitChange, replyText, TASK_PATH, taskText } from "./support/project.mjs";
 
-const project = readProject(agentsFile(), "example");
+const project = readProject(agentsFile());
 const entry = (number, handoff, verdict, limit = 3) => `### Implementation review ${number} of ${limit}, ${handoff}: ${verdict}`;
 const CODE = { head: "main 1", refs: "1", index: "1", tracked: "1", untracked: "1" };
 const stateOf = (text, changes = {}) => ({
@@ -206,9 +206,9 @@ test("the pending handoff must agree with the frontmatter, the task and the tabl
 });
 
 test("only Codex reviews and only Claude Code implements", () => {
-  assert.equal(readProject(agentsFile({ reviewer: "Claude Code | example | claude-opus-5 | high" }), "example").stop.code, "route");
-  assert.equal(readProject(agentsFile(), "other").stop.code, "route");
-  assert.equal(readProject("# Nothing", "example").stop.code, "route");
+  assert.equal(readProject(agentsFile({ reviewer: "Claude Code | example | claude-opus-5 | high" })).stop.code, "route");
+  assert.equal(readProject(agentsFile().replace("Account profile", "Client context")).stop.code, "route");
+  assert.equal(readProject("# Nothing").stop.code, "route");
 });
 
 // --- Replies ---
@@ -248,7 +248,7 @@ test("the limit comes from the task, or from AGENTS.md when the task records non
   const none = { ...project, cycles: null };
   const without = decide({ text: taskText(), taskPath: TASK_PATH, replies: [], project: none, confirmedLimit: null, startLimits: null });
   stops(without, "limit-reached", /missing or unreadable/);
-  for (const cycles of ["manual", "0", "three", "2.5"]) assert.equal(readProject(agentsFile({ cycles }), "example").cycles, null, cycles);
+  for (const cycles of ["manual", "0", "three", "2.5"]) assert.equal(readProject(agentsFile({ cycles })).cycles, null, cycles);
 });
 
 test("a new run with a limit change needs the confirmation of the latest limit", () => {
@@ -334,7 +334,7 @@ test("a limit change that contradicts the task's history stops, even when confir
 });
 
 test("a limit that changed in AGENTS.md does not reach a phase that already has reviews", () => {
-  const raised = readProject(agentsFile({ cycles: "5" }), "example");
+  const raised = readProject(agentsFile({ cycles: "5" }));
   const ask = (task) => decide({ text: taskText(task), taskPath: TASK_PATH, replies: [], project: raised, confirmedLimit: null, startLimits: null });
   stops(ask(second), "entries", /review 1 of 3, HX-004.+is 5/);
   does(ask({ ...second, limits: [FREEZE] }), { action: "review", number: 2, limit: 3 });

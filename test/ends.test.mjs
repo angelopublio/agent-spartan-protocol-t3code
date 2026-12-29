@@ -91,7 +91,7 @@ describe("the end of the agents of a run", () => {
 
 describe("T3 Code goes down after the agent's run was made, and before its agent started", { concurrency: 6 }, () => {
   const agentsIn = (events) => events.filter((event) => event.startsWith("agent HX")).map((event) => event.slice(6));
-  const ROLES = [["HX-004 reviewer-impl 1 of 3", ["CHANGES_REQUESTED", "APPROVED"]], [NAME, ["CHANGES_REQUESTED", "APPROVED"]], ["HX-005 implementer 1 of 3", ["APPROVED"]]];
+  const ROLES = [["HX-004 reviewer.implementation 1 of 3", ["CHANGES_REQUESTED", "APPROVED"]], [NAME, ["CHANGES_REQUESTED", "APPROVED"]], ["HX-005 implementer 1 of 3", ["APPROVED"]]];
   for (const [label, verdicts] of ROLES) {
     it(`${label}: it does not start on the new server, and nothing proves its end`, async (t) => {
       const project = await makeProject(t);
@@ -154,11 +154,11 @@ describe("T3 Code goes down after the agent's run was made, and before its agent
       const { project, server } = await prepare(t, NAME, ["CHANGES_REQUESTED"]);
       server.beforeReturn = () => server.cancelAll("Not now.");
       await server.start(project.input);
-      assert.match(server.notifications[0].message, BY_HAND);
+      assert.match(server.notifications[0].message, new RegExp(`${BY_HAND.source.slice(0, -1)} Account profile: example \\(source: table\\)\\.$`));
     });
 
     it(`${name}, with a reviewer: a new run still makes the review again`, async (t) => {
-      const { project, server } = await prepare(t, "HX-004 reviewer-impl 1 of 3", ["APPROVED"]);
+      const { project, server } = await prepare(t, "HX-004 reviewer.implementation 1 of 3", ["APPROVED"]);
       const { detail } = await server.start(project.input);
       assert.match(detail, says);
       assert.match(detail, /then start a new run\. Command:/);

@@ -6,9 +6,13 @@ import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 
+import { createProfileRecord, profileDigest } from "../../src/account-profiles.mjs";
+
 const run = promisify(execFile);
 const TASK_FILE = "0002-last-items.md";
 export const TASK_PATH = `spartan/tasks/${TASK_FILE}`;
+export const DEFAULT_INSTANCES = { Codex: "codex-instance", "Claude Code": "claude-instance" };
+export const DEFAULT_PROFILES = { default: "example", profiles: { example: DEFAULT_INSTANCES } };
 export const FREEZE = "- Implementation review limit: 3 (source: project `AGENTS.md`, `Review cycles: 3`, policy: review-v1)";
 /** A change of the limit. Unless told otherwise, it was added while the review before `review` was going on. */
 export const limitChange = (from, to, review, counted = Math.max(0, review - 2)) =>
@@ -19,13 +23,18 @@ export const git = async (folder, ...args) => {
   return (await run("git", ["-C", folder, ...identity, ...args])).stdout.trim();
 };
 
-export const agentsFile = ({ cycles = "3", reviewer = "Codex | example | model-astra | medium" } = {}) => `# Example
+export const agentsFile = ({
+  cycles = "3",
+  profile = "example",
+  implementer = `Claude Code | ${profile} | claude-opus-5 | high`,
+  reviewer = `Codex | ${profile} | model-astra | medium`,
+} = {}) => `# Example
 
 ## Agent hosts
 
-| Binding | Host | Client context | Model | Effort |
+| Binding | Host | Account profile | Model | Effort |
 | --- | --- | --- | --- | --- |
-| implementer | Claude Code | example | claude-opus-5 | high |
+| implementer | ${implementer} |
 | reviewer.implementation | ${reviewer} |
 
 ## Spartan tasks
@@ -152,7 +161,7 @@ async function makeTemplate() {
 }
 
 /** Makes the project. `t` removes it when the test ends. */
-export async function makeProject(t, { task = {}, worktree = false, agents = null } = {}) {
+export async function makeProject(t, { task = {}, worktree = false, agents = null, accountProfile = null } = {}) {
   template ??= makeTemplate();
   const folder = await mkdtemp(path.join(await realpath(os.tmpdir()), "spartan-test-"));
   t.after(() => rm(folder, { recursive: true, force: true }));
@@ -175,12 +184,14 @@ export async function makeProject(t, { task = {}, worktree = false, agents = nul
   const taskFile = path.join(opsRoot, TASK_PATH);
   const repliesFolder = path.join(opsRoot, ".spartan-t3code/0002");
   const stateFile = path.join(opsRoot, ".spartan-t3code/0002-state.json");
+  const profileFile = path.join(opsRoot, ".spartan-t3code/0002-account-profile.json");
+  const runProfileFile = path.join(opsRoot, ".spartan-t3code/0002-run.json");
   await mkdir(path.dirname(taskFile), { recursive: true });
   await writeFile(taskFile, taskText(task));
   const copies = path.join(folder, "copies");
   const copy = path.join(copies, "review-1");
   await mkdir(copy, { recursive: true });
-  const settings = { opsRoot, t3Context: "example", t3Codex: "codex-instance", t3Claude: "claude-instance", t3ReviewCopies: copies };
+  const settings = { opsRoot, t3ReviewCopies: copies, ...(accountProfile !== null ? { t3AccountProfile: accountProfile } : {}) };
   // Written at once, which is much faster than one Git command for each.
   const lines = Object.entries(settings).map(([name, value]) => `\t${name} = ${value}\n`);
   await appendFile(path.join(folder, "code/.git/config"), `[spartan]\n${lines.join("")}`);
@@ -193,8 +204,12 @@ export async function makeProject(t, { task = {}, worktree = false, agents = nul
     taskFile,
     repliesFolder,
     stateFile,
+    profileFile,
+    runProfileFile,
     readState: async () => JSON.parse(await readFile(stateFile, "utf8")),
     changeState: async (change) => writeFile(stateFile, JSON.stringify(change(JSON.parse(await readFile(stateFile, "utf8"))))),
+    readProfileRecord: async () => JSON.parse(await readFile(profileFile, "utf8")),
+    readRunProfile: async () => JSON.parse(await readFile(runProfileFile, "utf8")),
     copy,
     input: { repository, task: "0002" },
     replyFile,
@@ -202,9 +217,14 @@ export async function makeProject(t, { task = {}, worktree = false, agents = nul
     writeTask: (text) => writeWhole(taskFile, text),
     changeTask: async (change) => writeWhole(taskFile, change(await readFile(taskFile, "utf8"))),
     replies: async () => (await readdir(repliesFolder).catch(() => [])).sort(),
-    async storeReply(handoff, verdict, options) {
+    async storeReply(handoff, verdict, options = {}) {
       await mkdir(repliesFolder, { recursive: true });
       await writeFile(replyFile(handoff), replyText(handoff, verdict, options));
+      if (options.withProfile !== false) {
+        const alias = options.profileAlias ?? "example";
+        const instances = options.profileInstances ?? DEFAULT_INSTANCES;
+        await createProfileRecord(profileFile, { taskPath: TASK_PATH, alias, digest: profileDigest(instances) }).catch(() => {});
+      }
     },
   };
 }

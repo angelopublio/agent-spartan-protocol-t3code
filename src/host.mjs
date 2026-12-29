@@ -8,6 +8,7 @@ import path from "node:path";
 import { performance } from "node:perf_hooks";
 import { promisify } from "node:util";
 
+import { readAccountProfiles } from "./account-profiles.mjs";
 import { agentProcesses, findSurvivor } from "./processes.mjs";
 import { readRestartSetting } from "./restart-setting.mjs";
 import { replaceFile } from "./task-store.mjs";
@@ -25,6 +26,7 @@ export function createHost() {
     serverId: () => `${process.pid}-${performance.timeOrigin}`,
     now: () => Date.now(),
     restartSetting: () => readRestartSetting({ home: process.env.T3CODE_HOME?.trim() || path.join(os.homedir(), ".t3"), pid: process.pid }),
+    accountProfiles: () => readAccountProfiles(path.join(os.homedir(), ".spartan-account-profiles", "profiles.json")),
     showRun: (command, runId) => t3(command, "workflow", "show", runId, "--json"),
     showThread: (command, threadId) => t3(command, "thread", "show", threadId, "--json", "--messages", "20"),
     agentProcesses: (request) => agentProcesses({ ...request, serverPid: process.pid }),

@@ -150,9 +150,9 @@ test("a reply that is cut while it is stored never damages another one", async (
   }
 });
 
-test("names are the ones of the Relay", () => {
+test("names are derived from the route binding", () => {
   const cases = [["codex", "gpt-5-astra", "astra"], ["claude", "claude-opus-5-6", "opus"], ["claude", "claude-sonnet-5-high", "sonnet"], ["codex", "gpt-5", "gpt-5"], ["codex", "codex-5", "5"]];
   for (const [kind, model, short] of cases) assert.equal(shortModel(kind, model), short, model);
-  assert.equal(threadTitle("review", { host: "Codex", model: "gpt-5-astra" }), "reviewer implementation (codex astra)");
-  assert.equal(threadTitle("correct", { host: "Claude Code", model: "claude-opus-5-6" }), "implementer (claude opus)");
+  assert.equal(threadTitle({ binding: "reviewer.implementation", host: "Codex", model: "gpt-5-astra" }), "reviewer.implementation (codex astra)");
+  assert.equal(threadTitle({ binding: "implementer", host: "Claude Code", model: "claude-opus-5-6" }), "implementer (claude opus)");
 });

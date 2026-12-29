@@ -5,7 +5,16 @@ import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 
-import { changedInCopy, changedParts, findCopyProblem, findNestedRepository, git, gitSetting, PROJECT, readOriginal, readRefState, realFolder } from "./checkout.mjs";
+import {
+  createProfileRecord,
+  describeSource,
+  formatProfileNote,
+  readProfileRecord,
+  readRunProfile,
+  resolveProfile,
+  saveRunProfile,
+} from "./account-profiles.mjs";
+import { changedInCopy, changedParts, findCopyProblem, findNestedRepository, git, gitSetting, PROJECT, readLocalSetting, readOriginal, readRefState, realFolder } from "./checkout.mjs";
 import { checkReply, keepRefusedReply, listReplies, namesIn, readSummary, storeReply } from "./replies.mjs";
 import { checkClosed, decide, ENDS, findGap, findMissing, findUnconfirmedLimit, foreignState, isSaved, LEFT, limitRecords, readProject, tellsRound } from "./rules.mjs";
 import { stop } from "./stops.mjs";
@@ -48,7 +57,7 @@ export async function prepare({ repository: given, task }, host) {
   if (nested) return stop("settings", `The checkout holds another repository, ${nested}, which is not supported.`);
 
   const settings = {};
-  for (const name of ["opsRoot", "t3Context", "t3Codex", "t3Claude", "t3ReviewCopies"]) {
+  for (const name of ["opsRoot", "t3ReviewCopies"]) {
     settings[name] = await gitSetting(repository, `spartan.${name}`);
     if (settings[name] === null) return stop("settings", `The local Git setting \`spartan.${name}\` is not set.`);
   }
@@ -75,32 +84,105 @@ export async function prepare({ repository: given, task }, host) {
   const shared = await realFolder(path.resolve(repository, (await git(repository, "rev-parse", "--git-common-dir")).trimEnd()));
   return {
     task,
-    id: parseTask(await readFile(taskFile, "utf8")).meta.id ?? null,
+    id: parseTask(await readFile(taskFile, "utf8")).meta.id?.trim() || null,
     repository,
     taskPath,
     taskFile,
     repliesFolder: path.join(opsRoot, ".spartan-t3code", task),
     stateFile: path.join(opsRoot, ".spartan-t3code", `${task}-state.json`),
+    profileFile: path.join(opsRoot, ".spartan-t3code", `${task}-account-profile.json`),
+    runProfileFile: path.join(opsRoot, ".spartan-t3code", `${task}-run.json`),
     copy,
-    context: settings.t3Context,
-    instances: { Codex: settings.t3Codex, "Claude Code": settings.t3Claude },
     command,
     pool: `spartan ${createHash("sha256").update(shared).digest("hex").slice(0, 12)}`,
   };
 }
 
-/** Decides the next stage, and records the original, the refs and the T3 Code server it starts with. */
-export async function decideNext({ setup, run, confirmedLimit, startLimits }, host) {
+const holdProfileStop = (stopped) => ({ stop: { ...stopped.stop, held: true } });
+
+/**
+ * Resolves `AGENTS.md`, optional local `spartan.t3AccountProfile`, the machine registry and the
+ * task's immutable profile record once at run entry (and once on restart resumption).
+ */
+export async function selectProfile({ setup, run, requireRecord = false }, host) {
   const server = host.serverId();
-  const project = readProject(await readFile(path.join(setup.repository, "AGENTS.md"), "utf8"), setup.context);
-  if (project.stop) return project;
+  let agentsText;
+  try {
+    agentsText = await readFile(path.join(setup.repository, "AGENTS.md"), "utf8");
+  } catch (error) {
+    return holdProfileStop(stop("route", `\`AGENTS.md\` cannot be read (${error.code ?? "read error"}).`));
+  }
+  const project = readProject(agentsText);
+  if (project.stop) return holdProfileStop(project);
+
+  const projectSetting =
+    project.accountProfile === null ? await readLocalSetting(setup.repository, "spartan.t3AccountProfile") : { status: "absent" };
+  if (project.accountProfile === null && projectSetting.status !== "set" && projectSetting.status !== "absent") {
+    return holdProfileStop(stop("settings", projectSetting.reason));
+  }
+  const resolved = resolveProfile({ tableProfile: project.accountProfile, projectSetting, registryResult: await host.accountProfiles() });
+  if (!resolved.ok) return holdProfileStop(stop(resolved.code, resolved.reason));
+
+  const stored = await readProfileRecord(setup.profileFile);
+  if (stored.status === "invalid") return holdProfileStop(stop("account-profile-changed", stored.reason));
+  if (stored.status === "missing") {
+    const [statePlace, replyFiles] = await Promise.all([placeOfState(setup.stateFile), namesIn(setup.repliesFolder)]);
+    if (requireRecord || statePlace === "own" || replyFiles.length > 0) {
+      return holdProfileStop(
+        stop(
+          "account-profile-changed",
+          requireRecord
+            ? "The task's account profile record is missing."
+            : "The task's account profile record is missing, while workflow state or replies already exist for this task.",
+        ),
+      );
+    }
+    return { project, profile: resolved.profile, instances: resolved.instances, recordExists: false, server };
+  }
+
+  const { record } = stored;
+  if (record.taskPath !== setup.taskPath) {
+    return holdProfileStop(
+      stop("account-profile-changed", `The task's account profile record belongs to "${record.taskPath}", not "${setup.taskPath}".`),
+    );
+  }
+  if (record.alias !== resolved.profile.alias) {
+    return holdProfileStop(
+      stop(
+        "account-profile-changed",
+        `This task is bound to account profile "${record.alias}", not "${resolved.profile.alias}" (from ${describeSource(resolved.profile.source)}).`,
+      ),
+    );
+  }
+  if (record.digest !== resolved.profile.digest) {
+    return holdProfileStop(
+      stop("account-profile-changed", `The required provider mappings for account profile "${record.alias}" changed since this task started.`),
+    );
+  }
+
+  await saveRunProfile(setup.runProfileFile, { runId: run, alias: resolved.profile.alias, source: resolved.profile.source });
+  return { project, profile: resolved.profile, instances: resolved.instances, recordExists: true, server };
+}
+
+/** Reads durable run profile details for `runId` even when full preparation cannot run. */
+export async function readRunProfileForInput({ repository, task }, runId) {
+  if (!/^\d{4}$/.test(task) || !path.isAbsolute(repository)) return null;
+  const repo = await realFolder(repository).catch(() => null);
+  const opsSetting = repo && (await gitSetting(repo, "spartan.opsRoot").catch(() => null));
+  const opsRoot = opsSetting && path.isAbsolute(opsSetting) ? await realFolder(opsSetting).catch(() => null) : null;
+  return opsRoot ? readRunProfile(path.join(opsRoot, ".spartan-t3code", `${task}-run.json`), runId) : null;
+}
+
+/** Decides the next stage using the run's entry selection, and initializes the binding on first eligible review. */
+export async function decideNext({ setup, run, confirmedLimit, startLimits, selection, mayInitialize = true }, host) {
+  const server = host.serverId();
   const original = await readOriginal(setup);
   const decision = decide({
     run,
     text: original.task,
     taskPath: setup.taskPath,
     replies: await listReplies(setup.repliesFolder),
-    project,
+    project: selection.project,
     confirmedLimit,
     startLimits,
     state: await readState(setup.stateFile),
@@ -108,8 +190,47 @@ export async function decideNext({ setup, run, confirmedLimit, startLimits }, ho
     foreign: (await placeOfState(setup.stateFile)) === "foreign",
     code: original,
   });
-  if (decision.stop) return decision;
-  return { decision, project, original, limits: limitRecords(original.task), server, since: host.now(), today: dayOf(host.now()) };
+  if (decision.stop) return { ...decision, server };
+
+  let initialized = false;
+  if (!selection.recordExists && mayInitialize) {
+    if (decision.action !== "review") {
+      return {
+        stop: {
+          ...stop("account-profile-changed", "The task's account profile record is missing and cannot be initialized for this action.", { handoff: decision.handoff }).stop,
+          held: true,
+        },
+        server,
+      };
+    }
+    const created = await createProfileRecord(setup.profileFile, {
+      taskPath: setup.taskPath,
+      alias: selection.profile.alias,
+      digest: selection.profile.digest,
+    });
+    if (!created) {
+      return {
+        stop: {
+          ...stop("account-profile-changed", "The task's account profile record already exists with a different binding.", { handoff: decision.handoff }).stop,
+          held: true,
+        },
+        server,
+      };
+    }
+    await saveRunProfile(setup.runProfileFile, { runId: run, alias: selection.profile.alias, source: selection.profile.source });
+    initialized = true;
+  }
+
+  return {
+    decision,
+    project: selection.project,
+    original,
+    limits: limitRecords(original.task),
+    server,
+    since: host.now(),
+    today: dayOf(host.now()),
+    initialized,
+  };
 }
 
 // The local date, as the frontmatter has it. It is decided once, so that a write that runs again
@@ -258,11 +379,12 @@ function isHalfway({ meta, entries }) {
 }
 
 /** What a run that wrote nothing tells about the corrections, when they are half-way in the task or left as a block. */
-export async function readUnfinished({ setup }) {
+export async function readUnfinished({ setup, run = null }) {
   const text = await readFile(setup.taskFile, "utf8");
   const task = parseTask(text);
   const own = task.meta.status === "blocked" ? readOwnStop(sectionText(text, "Blockers")) : null;
-  return { handoff: own?.handoff ?? (isHalfway(task) ? task.meta.handoff_id : null) };
+  const profile = run ? await readRunProfile(setup.runProfileFile, run) : null;
+  return { handoff: own?.handoff ?? (isHalfway(task) ? task.meta.handoff_id : null), profile };
 }
 
 /**
@@ -286,7 +408,7 @@ export async function findHalfway({ setup, round = null, confirmedLimit = null }
     return { changed: true, run, gap: state === round ? null : (findGap(state, handoff) ?? tellRefChange(state.project, await readRefState(setup.repository))) };
   }
   const agentsText = await readFile(path.join(setup.repository, "AGENTS.md"), "utf8").catch(() => "");
-  const project = readProject(agentsText, setup.context);
+  const project = readProject(agentsText);
   const unconfirmed = findUnconfirmedLimit(task, readReviewCycles(agentsText), confirmedLimit);
   return { handoff, run, since, text, today: dayOf(host.now()), project: project.stop ? null : project, unconfirmed };
 }
@@ -343,7 +465,7 @@ export function findInterruption(server, host) {
  * How the agent's run is going: `{ working }`, `{ ended }` with what the agent returned, a stop,
  * or `{ unreadable }` when T3 Code did not answer.
  */
-export async function look({ setup, decision, route, mode, label, child, server, startedAt, limit }, host) {
+export async function look({ setup, decision, route, instance, profile, mode, label, child, server, startedAt, limit }, host) {
   const interrupted = findInterruption(server, host);
   if (interrupted) return interrupted;
   const { handoff } = decision;
@@ -358,7 +480,7 @@ export async function look({ setup, decision, route, mode, label, child, server,
     const seen = { threadId, processes };
     const ended = ENDED.includes(run.status) || run.status === "paused";
 
-    const wrong = thread && findWrongThread(thread, { instance: setup.instances[route.host], route, mode });
+    const wrong = thread && findWrongThread(thread, { instance, profile, route, mode });
     const requests = thread?.thread.pendingRequestCount;
     // It comes before everything else, also when the run has ended or is paused.
     if (isCount(requests) && requests > 0) {
@@ -385,8 +507,12 @@ export async function look({ setup, decision, route, mode, label, child, server,
 
 const isCount = (value) => Number.isInteger(value) && value >= 0;
 
-function findWrongThread({ thread, messages }, { instance, route, mode }) {
-  const expected = { providerInstanceId: instance, model: route.model, runtimeMode: mode };
+function findWrongThread({ thread, messages }, { instance, profile, route, mode }) {
+  if (thread.providerInstanceId !== instance) {
+    const alias = profile?.alias ? ` (account profile "${profile.alias}")` : "";
+    return `The agent's thread has the providerInstanceId "${thread.providerInstanceId}" for ${route.host}; expected "${instance}"${alias}.`;
+  }
+  const expected = { model: route.model, runtimeMode: mode };
   for (const [field, value] of Object.entries(expected)) {
     if (thread[field] !== value) return `The agent's thread has the ${field} "${thread[field]}"; expected "${value}".`;
   }
@@ -498,9 +624,9 @@ export async function checkCorrection({ setup, decided, server, reply, run }, ho
 export async function checkClosing({ setup, decided, server }, host) {
   const interrupted = findInterruption(server, host);
   if (interrupted) return interrupted;
-  const now = await readOriginal(setup);
   const { decision, original, project } = decided;
   const { handoff } = decision;
+  const now = await readOriginal(setup);
   const problem = findRoundProblem(decided, now);
   if (problem) return problem;
   const changed = changedParts(original, now, PROJECT);
@@ -512,7 +638,7 @@ export async function checkClosing({ setup, decided, server }, host) {
 }
 
 /** What the human reads when the run ends well: what was done, the next step and the reviewer's own words. */
-export async function readNotice({ setup, decided, outcome }) {
+export async function readNotice({ setup, decided, outcome, profile = null }) {
   const { approved, number, limit, nextHandoff } = decided.decision;
   const text = await readFile(setup.taskFile, "utf8");
   const title = text.match(/^# (.+)$/m)?.[1].trim() ?? "";
@@ -523,6 +649,7 @@ export async function readNotice({ setup, decided, outcome }) {
     outcome === "completed"
       ? `Task ${setup.task} is completed: ${title}. ${sectionText(text, "Objective")}`
       : `Task ${setup.task} is approved and has work left, which you start (${nextHandoff}): ${title}.`,
+    formatProfileNote(profile),
     `Next step: ${action}`,
     suggestion.split("\n").some(isSuggestion) ? suggestion : "",
     `The reviewer, in the approval of ${approved} (review ${number} of ${limit}): ${reply.split(/^SPARTAN-HANDOFF:/m)[0].trim() || "its reply is not stored here; its entry is in the task."}`,
@@ -544,7 +671,7 @@ const firstThread = (run, step) => `workflow:${createHash("sha256").update(`${ru
  * of the one agent that `seen` is of. `byHand` tells that T3 Code will never show what is missing of an
  * implementer, so that no new run can confirm its end either.
  */
-export async function confirmEnd({ setup, since, agent, children, seen, folder }, host) {
+export async function confirmEnd({ setup, since, agent, instance = null, children, seen, folder }, host) {
   const server = host.serverId();
   let known = {};
   try {
@@ -554,7 +681,16 @@ export async function confirmEnd({ setup, since, agent, children, seen, folder }
       const { run, steps: all } = await host.showRun(setup.command, id);
       const steps = all.filter(({ kind }) => kind === "agent");
       agents.push({ id, run, steps, byHand: key.includes(" implementer ") });
-      if (key === seen.key) known = { reply: replyOf(run), threadId: steps[0]?.threadId ?? seen.threadId };
+      if (key === seen.key) {
+        const replyingThread = steps.length === 1 ? steps[0].threadId : null;
+        const rawReply = replyOf(run);
+        let reply = null;
+        if (rawReply !== null && instance && replyingThread) {
+          const shown = await host.showThread(setup.command, replyingThread).catch(() => null);
+          if (shown?.thread?.providerInstanceId === instance) reply = rawReply;
+        }
+        known = { reply, threadId: replyingThread ?? seen.threadId };
+      }
     }
     for (const { id, run, steps, byHand } of agents) {
       if (!ENDED.includes(run.status)) return { server, ...known, reason: "T3 Code is still ending the agent's run." };

@@ -5,9 +5,11 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 
+import { parseAccountProfiles, readAccountProfiles } from "../../src/account-profiles.mjs";
 import { agentProcesses, findSurvivor } from "../../src/processes.mjs";
 import { replaceFile } from "../../src/task-store.mjs";
 import { AGENT_WORKFLOW, defineWorkflows, REVIEW_WORKFLOW } from "../../src/workflow.mjs";
+import { DEFAULT_PROFILES } from "./project.mjs";
 
 /**
  * From one point on, such as `before task write 2`, no write of the workflow works any more, until
@@ -132,7 +134,7 @@ const turn = () => new Promise((resolve) => setImmediate(resolve));
  * @param {number | null} [options.survives] For how many checks an agent's process outlives a crash; null for ever.
  * @param {number | null} [options.lingers] The same after the agent's turn, with the server up: T3 Code keeps an idle agent for a while.
  */
-export function createServer({ agent, crashes = [], survives = 0, lingers = 8, temporaryFolders = [] }) {
+export function createServer({ agent, crashes = [], survives = 0, lingers = 8, temporaryFolders = [], profiles = DEFAULT_PROFILES, profilesFile = null }) {
   const server = {
     boot: 1,
     clock: Date.now(),
@@ -491,6 +493,12 @@ export function createServer({ agent, crashes = [], survives = 0, lingers = 8, t
     now: () => server.clock,
     temporaryFolders: async () => temporaryFolders,
     restartSetting: async () => ({ on: false }),
+    accountProfiles: async () =>
+      profilesFile !== null
+        ? readAccountProfiles(profilesFile)
+        : typeof profiles === "string"
+          ? parseAccountProfiles(profiles)
+          : parseAccountProfiles(JSON.stringify(profiles)),
     showRun: async (command, id) => {
       const { status, detail, result, steps } = server.runs.get(id);
       return structuredClone({ run: { runId: id, status, detail, result }, steps: [...steps.values()] });

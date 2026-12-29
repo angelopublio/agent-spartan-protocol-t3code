@@ -9,8 +9,13 @@ const LABEL = "HX-004 implementer 1 of 3";
 const ROUTE = { host: "Claude Code", model: "claude-opus-5" };
 
 /** One look at a run that T3 Code shows like this. */
-async function see({ status, result, requests, attempts, wrong, hasThread, late, processes = async () => [] }) {
-  const thread = { providerInstanceId: "claude-instance", model: wrong ? "another" : ROUTE.model, runtimeMode: "auto", pendingRequestCount: requests };
+async function see({ status, result, requests, attempts, wrong, wrongInstance = false, hasThread, late, processes = async () => [] }) {
+  const thread = {
+    providerInstanceId: wrongInstance ? "secret-actual-id" : "claude-instance",
+    model: wrong ? "another" : ROUTE.model,
+    runtimeMode: "auto",
+    pendingRequestCount: requests,
+  };
   const host = {
     serverId: () => "server-1",
     now: () => (late ? 100 : 1),
@@ -18,8 +23,23 @@ async function see({ status, result, requests, attempts, wrong, hasThread, late,
     showThread: async () => ({ thread, messages: [] }),
     agentProcesses: processes,
   };
-  const setup = { command: "t3", instances: { "Claude Code": "claude-instance" } };
-  return look({ setup, decision: { handoff: "HX-004" }, route: ROUTE, mode: "auto", label: LABEL, child: "run-2", server: "server-1", startedAt: 0, limit: 50 }, host);
+  const setup = { command: "t3" };
+  return look(
+    {
+      setup,
+      decision: { handoff: "HX-004" },
+      route: ROUTE,
+      instance: "claude-instance",
+      profile: { alias: "alpha", source: "table" },
+      mode: "auto",
+      label: LABEL,
+      child: "run-2",
+      server: "server-1",
+      startedAt: 0,
+      limit: 50,
+    },
+    host,
+  );
 }
 
 test("each combination of the status, the result, the open requests, the tries, the thread and the time", async () => {
@@ -57,6 +77,15 @@ test("each combination of the status, the result, the open requests, the tries, 
 test("a request in a thread with another mode tells both", async () => {
   const { stop } = await see({ status: "completed", result: null, requests: 1, attempts: 1, wrong: true, hasThread: true, late: false });
   assert.match(stop.reason, /asked for an approval or an answer.+has the model "another"/);
+});
+
+test("a wrong provider instance reports host, alias and expected/actual providerInstanceId", async () => {
+  const { stop } = await see({ status: "running", result: null, requests: 0, attempts: 1, wrong: false, wrongInstance: true, hasThread: true, late: false });
+  assert.equal(stop.code, "mode");
+  assert.match(stop.reason, /Claude Code/);
+  assert.match(stop.reason, /"alpha"/);
+  assert.match(stop.reason, /secret-actual-id/);
+  assert.match(stop.reason, /claude-instance/);
 });
 
 test("processes that cannot be read never hide what the thread shows", async () => {

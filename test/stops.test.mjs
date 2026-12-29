@@ -12,7 +12,7 @@ import { complete, setFields, standIns, summaryText } from "./support/agents.mjs
 import { createServer } from "./support/engine.mjs";
 import { addDecision, agentsFile, CORRECTED, envelope, FREEZE, git, headingsOf, limitChange, makeProject, replyText } from "./support/project.mjs";
 
-const REVIEW = "agent HX-004 reviewer-impl 1 of 3";
+const REVIEW = "agent HX-004 reviewer.implementation 1 of 3";
 const ROUND = "agent HX-004 implementer 1 of 3";
 
 /** Runs the workflow to a stop and checks what every stop must do. */
@@ -51,7 +51,7 @@ cases("the input and the settings", [
   ["the task does not exist", { code: "settings", reason: /0 task files/, before: ({ taskFile }) => rm(taskFile) }],
   ["the repository is not the top folder", { code: "settings", reason: /not the top folder/, before: (project) => void (project.input.repository = path.join(project.repository, "src")) }],
   ["the repository is a relative path", { code: "settings", reason: /not an absolute path/, input: { repository: "code" } }],
-  ["a setting is missing", { code: "settings", reason: /spartan\.t3Codex/, before: setting("spartan.t3Codex", null) }],
+  ["a setting is missing", { code: "settings", reason: /spartan\.t3ReviewCopies/, before: setting("spartan.t3ReviewCopies", null) }],
   ["the copies are inside the repository", {
     code: "settings",
     reason: /must be outside the code repository/,
@@ -281,7 +281,7 @@ describe("the ways on after a stop", { concurrency: 4 }, () => {
       code: "limit-reached",
       reason: /For more reviews, record the limit change and, if no review is pending, finish the round by hand.+Then start a new run with that limit as `confirmedLimit`/,
       task,
-      agents: ["agent HX-005 reviewer-impl 2 of 2"],
+      agents: ["agent HX-005 reviewer.implementation 2 of 2"],
     });
     await project.changeTask(addDecision(limitChange(2, 4, 3, 2)));
     assert.match(await next(project, [], { confirmedLimit: 4 }), /stopped \(task\).+finish the round by hand/);
@@ -300,7 +300,7 @@ describe("limit changes while a run goes on", { concurrency: 4 }, () => {
       reason: /added after this run started/,
       task: second,
       on: during(limitChange(3, 5, 3)),
-      agents: ["agent HX-005 reviewer-impl 2 of 3", "agent HX-005 implementer 2 of 3"],
+      agents: ["agent HX-005 reviewer.implementation 2 of 3", "agent HX-005 implementer 2 of 3"],
     });
     assert.equal(headingsOf(await project.readTask()).at(-1), "### Implementation review 2 of 3, HX-005: CHANGES_REQUESTED");
     // The human confirms it, and a new run goes on from there.
@@ -317,7 +317,7 @@ describe("limit changes while a run goes on", { concurrency: 4 }, () => {
       reason: /changed during the review: the task file/,
       task: second,
       on: during(wrong),
-      agents: ["agent HX-005 reviewer-impl 2 of 3"],
+      agents: ["agent HX-005 reviewer.implementation 2 of 3"],
     });
     assert.ok(!(await project.replies()).includes("HX-005-implementation-review.txt"));
     const early = createServer({ agent: standIns({ verdicts: [] }) });
@@ -335,7 +335,7 @@ describe("limit changes while a run goes on", { concurrency: 4 }, () => {
       reason: /no other review fits/,
       task: second,
       on: during(limitChange(3, 1, 3)),
-      agents: ["agent HX-005 reviewer-impl 2 of 3"],
+      agents: ["agent HX-005 reviewer.implementation 2 of 3"],
     });
     const text = await project.readTask();
     assert.equal(headingsOf(text).at(-1), "### Implementation review 2 of 3, HX-005: CHANGES_REQUESTED");
@@ -399,5 +399,5 @@ it("a run that the human cancels ends its agent too", async (t) => {
   const run = await server.start(project.input);
   assert.equal(run.status, "cancelled");
   assert.deepEqual(server.working(), []);
-  assert.deepEqual(server.notifications, [{ title: "Spartan 0002: cancelled", message: "Not now." }]);
+  assert.deepEqual(server.notifications, [{ title: "Spartan 0002: cancelled", message: "Not now. Account profile: example (source: table)." }]);
 });

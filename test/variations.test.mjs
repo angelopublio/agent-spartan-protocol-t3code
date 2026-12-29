@@ -13,7 +13,7 @@ import { blockCorrection, issueReview, recordReview, resumeCorrection, stopCorre
 import { complete, setFields, summaryText } from "./support/agents.mjs";
 import { addDecision, agentsFile, envelope, FREEZE, limitChange, replyText, TASK_PATH, taskText } from "./support/project.mjs";
 
-const project = readProject(agentsFile(), "example");
+const project = readProject(agentsFile());
 const CODE = { head: "main 1", refs: "1", index: "1", tracked: "1", untracked: "1" };
 const today = "2026-03-04";
 const TASK = taskText();

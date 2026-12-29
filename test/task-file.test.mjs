@@ -65,7 +65,7 @@ test("a lost last entry shows while its handoff is the accepted one", async () =
   const { decide, readProject } = await import("../src/rules.mjs");
   const { agentsFile, TASK_PATH } = await import("./support/project.mjs");
   const text = taskText({ accepted: "HX-006", next: "none", entries: entries.slice(0, 2), limits: [FREEZE] });
-  const project = readProject(agentsFile(), "example");
+  const project = readProject(agentsFile());
   const decision = decide({ text, taskPath: TASK_PATH, replies: [], project, confirmedLimit: null, startLimits: null });
   assert.equal(decision.stop.code, "handoff");
 });

@@ -13,7 +13,7 @@ import { git, makeProject } from "./support/project.mjs";
 
 const LOOP = ["CHANGES_REQUESTED", "APPROVED"];
 const ROLES = {
-  reviewer: { label: "HX-004 reviewer-impl 1 of 3", verdicts: LOOP, last: "reviewer: working" },
+  reviewer: { label: "HX-004 reviewer.implementation 1 of 3", verdicts: LOOP, last: "reviewer: working" },
   corrector: { label: "HX-004 implementer 1 of 3", verdicts: LOOP, last: "corrector: corrected" },
   closer: { label: "HX-005 implementer 1 of 3", verdicts: ["APPROVED"], last: "closer: closed" },
 };
@@ -101,10 +101,11 @@ describe("a commit is told at every way out", { concurrency: 8 }, () => {
 
   it("a cancellation whose own checks cannot be made: that is told", async (t) => {
     for (const role of Object.keys(ROLES)) {
-      const noSetting = await leaves(t, role, async (request) => (await git(request.project.repository, "config", "--unset", "spartan.t3Codex"), cancels(request)));
-      assert.match(noSetting.said, /could not be checked: look at the task, at HEAD and at the refs\. .+spartan\.t3Codex/);
+      const noSetting = await leaves(t, role, async (request) => (await git(request.project.repository, "config", "--unset", "spartan.t3ReviewCopies"), cancels(request)));
+      assert.match(noSetting.said, /could not be checked: look at the task, at HEAD and at the refs\. .+spartan\.t3ReviewCopies/);
+      assert.match(noSetting.said, /Account profile: example \(source: table\)\./);
       const noRead = await leaves(t, role, async (request) => (await rm(path.join(request.project.repository, ".git/HEAD")), cancels(request)));
-      assert.match(noRead.said, /could not be checked: look at the task, at HEAD and at the refs\.$/);
+      assert.match(noRead.said, /could not be checked: look at the task, at HEAD and at the refs\. Account profile: example \(source: table\)\.$/);
     }
   });
 

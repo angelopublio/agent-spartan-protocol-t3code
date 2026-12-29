@@ -44,7 +44,7 @@ describe("a new run after a stop in the middle of the corrections", { concurrenc
     const { project } = await stoppedProject(t);
     const { run, server } = await start(project);
     assert.equal(run.status, "completed", run.detail);
-    assert.deepEqual(agentsOf(server), ["HX-004 implementer 1 of 3", "HX-005 reviewer-impl 2 of 3", "HX-006 implementer 2 of 3"]);
+    assert.deepEqual(agentsOf(server), ["HX-004 implementer 1 of 3", "HX-005 reviewer.implementation 2 of 3", "HX-006 implementer 2 of 3"]);
     assert.match(briefOf(server), /was stopped before it ended.+Look at them first/);
     const text = await project.readTask();
     assert.deepEqual(headingsOf(text), [FIRST, SECOND]);
@@ -239,7 +239,7 @@ describe("a run that the human cancels", { concurrency: 4 }, () => {
       const { server } = await start(project, { verdicts, on: { [point]: cancels } });
       const text = await project.readTask();
       assert.match(text, /^status: active$[\s\S]+^next_handoff_id: HX-00[45]$/m);
-      assert.deepEqual(server.notifications, [{ title: "Spartan 0002: cancelled", message: "Not now." }]);
+      assert.deepEqual(server.notifications, [{ title: "Spartan 0002: cancelled", message: "Not now. Account profile: example (source: table)." }]);
       assert.equal((await start(project)).run.status, "completed");
     }
   });
@@ -300,7 +300,7 @@ describe("a run that the human cancels between its first write and the start of 
           if (text === before) {
             // Nothing was opened by this run, or the round is still the one of the earlier run.
             assert.ok(!isOpen || (await project.readState()).run !== run.id, "it is left open");
-            assert.equal(message, "Not now.");
+            assert.equal(message, "Not now. Account profile: example (source: table).");
           } else {
             blocked += 1;
             assert.match(sectionText(text, "Blockers"), /^- Stopped by the workflow in the corrections of HX-004 \(cancelled\): The human cancelled the run\./);

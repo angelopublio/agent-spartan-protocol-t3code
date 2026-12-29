@@ -19,16 +19,23 @@ test("changes requested, corrected, then approved", async (t) => {
 
   assert.equal(run.status, "completed", run.detail);
   const { notice, ...result } = run.result;
-  assert.deepEqual(result, { task: "0002", handoff: "HX-005", verdict: "APPROVED", review: "2 of 3", outcome: "completed" });
-  assert.equal(run.title, "sp-0002 last-items");
+  assert.deepEqual(result, {
+    task: "0002",
+    handoff: "HX-005",
+    verdict: "APPROVED",
+    review: "2 of 3",
+    outcome: "completed",
+    accountProfile: { alias: "example", source: "table" },
+  });
+  assert.equal(run.title, "sp-0002 last-items [example, table]");
   assert.deepEqual(agentsOf(server), [
-    "agent HX-004 reviewer-impl 1 of 3",
+    "agent HX-004 reviewer.implementation 1 of 3",
     "agent HX-004 implementer 1 of 3",
-    "agent HX-005 reviewer-impl 2 of 3",
+    "agent HX-005 reviewer.implementation 2 of 3",
     "agent HX-006 implementer 2 of 3",
   ]);
   const threads = [...server.threads.values()].map(({ thread }) => [thread.title, thread.runtimeMode, thread.providerInstanceId, thread.model]);
-  const reviewer = ["reviewer implementation (codex model-astra)", "auto-accept-edits", "codex-instance", "model-astra"];
+  const reviewer = ["reviewer.implementation (codex model-astra)", "auto-accept-edits", "codex-instance", "model-astra"];
   const implementer = ["implementer (claude opus)", "auto", "claude-instance", "claude-opus-5"];
   assert.deepEqual(threads, [reviewer, implementer, reviewer, implementer]);
   for (const name of agentsOf(server).map((event) => event.slice(6))) assert.ok(run.steps.has(name), `the run has the step "${name}"`);
@@ -52,7 +59,7 @@ test("approved at once: the implementer closes the task, without the human", asy
   const server = createServer({ agent: standIns({ verdicts: ["APPROVED"] }) });
   const run = await server.start(project.input);
   assert.equal(run.status, "completed", run.detail);
-  assert.deepEqual(agentsOf(server), ["agent HX-004 reviewer-impl 1 of 3", "agent HX-005 implementer 1 of 3"]);
+  assert.deepEqual(agentsOf(server), ["agent HX-004 reviewer.implementation 1 of 3", "agent HX-005 implementer 1 of 3"]);
   assert.deepEqual(headingsOf(await project.readTask()), ["### Implementation review 1 of 3, HX-004: APPROVED"]);
 });
 
@@ -77,7 +84,7 @@ test("approved, and a decision is missing: the closing round blocks the task, an
   const close = (text, handoff) => setFields(complete(text, handoff), { status: "blocked" }).replace("## Blockers\n\nNone.", "## Blockers\n\n- The human chooses the name.");
   const server = createServer({ agent: standIns({ verdicts: ["APPROVED"], close }) });
   const run = await server.start(project.input);
-  assert.match(run.detail, /^Task 0002, HX-005: stopped \(blocked\)\. .+The human chooses the name\. Next step: /);
+  assert.match(run.detail, /^Task 0002, HX-005: stopped \(blocked\)\. .+The human chooses the name\. Account profile: example \(source: table\)\. Next step: /);
   assert.deepEqual(server.notifications, [{ title: "Spartan 0002: stopped", message: run.detail }]);
 });
 
@@ -87,7 +94,7 @@ test("blocked: recorded by the workflow alone, not counted, and the human is cal
   const run = await server.start(project.input);
   assert.equal(run.status, "stopped");
   assert.match(run.detail, /^Task 0002, HX-004: stopped \(blocked\)\. .+ Next step: /);
-  assert.deepEqual(agentsOf(server), ["agent HX-004 reviewer-impl 1 of 3"]);
+  assert.deepEqual(agentsOf(server), ["agent HX-004 reviewer.implementation 1 of 3"]);
   const text = await project.readTask();
   assert.deepEqual(headingsOf(text), ["### Implementation review not counted, HX-004: BLOCKED"]);
   assert.match(text, /^status: blocked$/m);
@@ -101,7 +108,7 @@ test("the limit reached with changes still requested: recorded, not corrected", 
   const run = await server.start(project.input);
   assert.equal(run.status, "stopped");
   assert.match(run.detail, /stopped \(limit-reached\)/);
-  assert.deepEqual(agentsOf(server), ["agent HX-006 reviewer-impl 3 of 3"], "no agent is called after it");
+  assert.deepEqual(agentsOf(server), ["agent HX-006 reviewer.implementation 3 of 3"], "no agent is called after it");
   const text = await project.readTask();
   assert.deepEqual(headingsOf(text), [...entries, "### Implementation review 3 of 3, HX-006: CHANGES_REQUESTED"]);
   assert.match(text, /^status: blocked$[\s\S]+^next_role: human-operator$[\s\S]+^next_handoff_id: none$/m);

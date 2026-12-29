@@ -27,16 +27,21 @@ import { closingPrompt, isNone, readOwnStop } from "./task-text.mjs";
 
 const HOSTS = { "reviewer.implementation": "Codex", implementer: "Claude Code" };
 
-/** The two routes and the review cycles that AGENTS.md declares, or a stop. */
-export function readProject(agentsText, context) {
+/** The two routes, declared account profile (or null) and review cycles that AGENTS.md declares, or a stop. */
+export function readProject(agentsText) {
   const routes = {};
   for (const [binding, host] of Object.entries(HOSTS)) {
-    const found = checkRoute(agentsText, { context, binding });
+    const found = checkRoute(agentsText, { binding });
     if (!found.ok) return stop("route", found.message);
     if (found.route.host !== host) return stop("route", `"${binding}" is bound to ${found.route.host}; only ${host} is supported.`);
     routes[binding] = found.route;
   }
-  return { reviewer: routes["reviewer.implementation"], implementer: routes.implementer, cycles: readReviewCycles(agentsText) };
+  return {
+    reviewer: routes["reviewer.implementation"],
+    implementer: routes.implementer,
+    accountProfile: routes["reviewer.implementation"].accountProfile,
+    cycles: readReviewCycles(agentsText),
+  };
 }
 
 const implementationLimits = (task) => task.limits.filter(({ phase }) => phase === "implementation");

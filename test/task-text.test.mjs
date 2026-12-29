@@ -15,7 +15,7 @@ import { blockCorrection, issueReview, readOwnStop, recordReview, resumeCorrecti
 import { summaryText } from "./support/agents.mjs";
 import { agentsFile, FREEZE, limitChange, replyText, TASK_PATH, taskText } from "./support/project.mjs";
 
-const project = readProject(agentsFile(), "example");
+const project = readProject(agentsFile());
 const today = "2026-03-04";
 const CODE = { head: "main 1", refs: "1", index: "1", tracked: "1", untracked: "1" };
 const ONLY_ONE = FREEZE.replaceAll("3", "1");

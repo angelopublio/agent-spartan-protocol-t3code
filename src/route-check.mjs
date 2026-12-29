@@ -10,21 +10,27 @@ const BINDINGS = [
   "arbiter.implementation",
 ];
 
-const COLUMNS = { binding: "binding", host: "host", context: "client context", model: "model", effort: "effort" };
+const COLUMNS = { binding: "binding", host: "host", accountProfile: "account profile", model: "model", effort: "effort" };
+const OBSOLETE_COLUMN = "client context";
 
 /**
  * The whole table is validated, not only the requested row. When several checks
  * fail, the first one in the order below is returned, whatever the row order.
  *
  * @param {string} tableText Markdown text that contains the `## Agent hosts` section.
- * @param {{ context: string, binding: string }} request Expected client context and exact role binding.
- * @returns {{ ok: true, route: { binding: string, host: string, context: string, model: string, effort: string } }
+ * @param {{ binding: string }} request Exact role binding.
+ * @returns {{ ok: true, route: { binding: string, host: string, accountProfile: string | null, model: string, effort: string } }
  *   | { ok: false, reason: string, message: string }}
  */
 export function checkRoute(tableText, request) {
-  const { context, binding } = request ?? {};
+  if (request !== null && typeof request === "object" && Object.hasOwn(request, "context")) {
+    return stop(
+      "context-unsupported",
+      'The "context" option is no longer supported; remove it and read "accountProfile" from the returned route instead.',
+    );
+  }
+  const { binding } = request ?? {};
 
-  if (isBlank(context)) return stop("expected-context-missing", "No expected client context was given.");
   if (isBlank(binding)) return stop("binding-missing", "No role binding was requested.");
   if (!BINDINGS.includes(binding)) {
     return stop("binding-unknown", `The requested binding "${binding}" is not one of: ${BINDINGS.join(", ")}.`);
@@ -56,21 +62,29 @@ export function checkRoute(tableText, request) {
   const duplicate = routes.find((route, i) => routes.findIndex((other) => other.binding === route.binding) !== i);
   if (duplicate) return stop("binding-duplicate", `The table declares "${duplicate.binding}" more than once.`);
 
-  const withoutContext = routes.find((route) => route.context === "");
-  if (withoutContext) return stop("context-missing", `The row for "${withoutContext.binding}" has no client context.`);
-
-  const contexts = [...new Set(routes.map((route) => route.context))];
-  if (contexts.length > 1) {
-    return stop("context-mixed", `The table declares more than one client context: ${contexts.map((c) => `"${c}"`).join(", ")}.`);
+  const filled = routes.filter((route) => route.accountProfile !== "");
+  const blank = routes.filter((route) => route.accountProfile === "");
+  if (filled.length > 0 && blank.length > 0) {
+    return stop(
+      "account-profile-incomplete",
+      `The table declares an account profile on some rows, but not on: ${blank.map((r) => `"${r.binding}"`).join(", ")}. Fill every row with the same name, or leave every row blank.`,
+    );
   }
-  if (contexts[0] !== context) {
-    return stop("context-mismatch", `The table declares client context "${contexts[0]}", not the expected "${context}".`);
+
+  if (filled.length > 0) {
+    const profiles = [...new Set(routes.map((route) => route.accountProfile))];
+    if (profiles.length > 1) {
+      return stop(
+        "account-profile-mixed",
+        `The table declares more than one account profile: ${profiles.map((p) => `"${p}"`).join(", ")}.`,
+      );
+    }
   }
 
   const route = routes.find((candidate) => candidate.binding === binding);
   if (!route) return stop("binding-not-declared", `The table has no row for "${binding}".`);
 
-  return { ok: true, route };
+  return { ok: true, route: { ...route, accountProfile: route.accountProfile || null } };
 }
 
 function stop(reason, message) {
@@ -148,6 +162,11 @@ function columnNames(table) {
 
 function findTableProblem(table) {
   const names = columnNames(table);
+  if (names.includes(OBSOLETE_COLUMN)) {
+    return names.includes(COLUMNS.accountProfile)
+      ? 'The table has both "Account profile" and the obsolete "Client context" column; remove the "Client context" column.'
+      : 'The table uses the obsolete "Client context" column; rename it to "Account profile".';
+  }
   for (const column of Object.values(COLUMNS)) {
     const count = names.filter((name) => name === column).length;
     if (count === 0) return `The table has no "${column}" column.`;
@@ -161,7 +180,7 @@ function findTableProblem(table) {
     }
   }
 
-  // An empty client context has its own reason, so it is not reported here.
+  // An all-blank account profile column is allowed, and mixed blank/filled rows have their own reason.
   for (const row of table.rows) {
     for (const column of [COLUMNS.binding, COLUMNS.host, COLUMNS.model, COLUMNS.effort]) {
       if (row[names.indexOf(column)] === "") return `The row "${row.join(" | ")}" has an empty "${column}" cell.`;

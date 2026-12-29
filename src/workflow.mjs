@@ -8,6 +8,7 @@
 // - Every step of a stage checks that the server is the one the stage started with. T3 Code goes on
 //   by itself after a restart, but a stage does not: it stops, and a new run makes its round again.
 
+import { formatProfileNote, formatSource } from "./account-profiles.mjs";
 import { makeCopy } from "./checkout.mjs";
 import { closingBrief, correctionBrief, reviewerBrief, runTitle, stageName, threadTitle } from "./prompts.mjs";
 import { addNotes, stop, stopMessage } from "./stops.mjs";
@@ -105,7 +106,14 @@ export function defineWorkflows({ T3, Effect, Schema }, host) {
           if (outcome === "completed") return;
           const unknown = promise(() => (mayHaveLeft(session) ? LEFT_UNKNOWN : null));
           const left = outcome === "cancelled" ? yield* leaveCancelled(input, id, session).pipe(Effect.catchCause(() => unknown)) : null;
-          const message = [reason ?? `The run was ${outcome}.`, left].filter(Boolean).join(" ");
+          const profile =
+            outcome === "cancelled"
+              ? yield* promise(() => (session?.profile ? Promise.resolve(session.profile) : work.readRunProfileForInput(input, id))).pipe(
+                  Effect.catchCause(() => promise(() => session?.profile ?? null)),
+                )
+              : null;
+          const profileNote = outcome === "cancelled" ? formatProfileNote(profile) : null;
+          const message = [reason ?? `The run was ${outcome}.`, left, profileNote].filter(Boolean).join(" ");
           yield* promise(() => host.notify(`Spartan ${input.task}: ${outcome}`, message)).pipe(Effect.catchCause(() => Effect.void));
         }).pipe(Effect.catchCause(() => Effect.void)),
     },
@@ -141,18 +149,30 @@ export function defineWorkflows({ T3, Effect, Schema }, host) {
   // another server may have opened one there, and that is not known until its steps have all come back.
   function* conductAndLeave(run, input, setup, server) {
     const opens = server !== host.serverId();
-    const session = { server, seen: { key: null, processes: [] }, since: Infinity, round: null, earlier: null, cleared: true, stage: null, opens };
+    const session = { server, seen: { key: null, processes: [] }, since: Infinity, round: null, earlier: null, cleared: true, stage: null, opens, selection: null, profile: null };
     sessions.set(run.id, session);
+    const entry = yield* act("account profile", promise(() => work.selectProfile({ setup, run: run.id }, host)));
+    if (entry.stop) return yield* tellHeld(setup, hold(entry), run.id);
+    session.selection = entry;
+    if (entry.recordExists) yield* setProfile(setup, session, entry.profile);
+
     const context = { run, setup, session, confirmedLimit: input.confirmedLimit ?? null, command: startCommand(setup, input) };
+    const withProfile = (stopped) =>
+      session.profile ? { stop: { ...stopped.stop, profile: stopped.stop.profile ?? session.profile } } : stopped;
     const ended = yield* guarded(conduct(context));
     if (!ended.stop) return ended;
-    if (ended.stop.held) return yield* tellHeld(setup, ended);
+    if (ended.stop.held) return withProfile(yield* tellHeld(setup, ended, run.id));
     const left = yield* guarded(leave(context, ended.stop));
     if (left.stop?.held) {
       const held = { stop: { ...left.stop, command: ended.stop.command } };
-      return yield* tellHeld(setup, addNotes(held, `The run had stopped before that (${ended.stop.code}): ${ended.stop.reason}`));
+      return withProfile(yield* tellHeld(setup, addNotes(held, `The run had stopped before that (${ended.stop.code}): ${ended.stop.reason}`), run.id));
     }
-    return addNotes(ended, left.stop ? `The task was not looked at after the stop. ${left.stop.reason}` : left.note);
+    return withProfile(addNotes(ended, left.stop ? `The task was not looked at after the stop. ${left.stop.reason}` : left.note));
+  }
+
+  function* setProfile(setup, session, profile) {
+    session.profile = profile;
+    yield* T3.title(runTitle(setup.task, setup.id, profile));
   }
 
   // Each start needs a key that is new, or T3 Code gives the run that already has it.
@@ -169,25 +189,35 @@ export function defineWorkflows({ T3, Effect, Schema }, host) {
     const { run, setup, session, confirmedLimit } = context;
     let startLimits = null;
     for (let turn = 1; ; turn += 1) {
-      const request = { setup, run: run.id, confirmedLimit, startLimits };
+      const mayInitialize = session.cleared && session.server === host.serverId();
+      const request = { setup, run: run.id, confirmedLimit, startLimits, selection: session.selection, mayInitialize };
       const decided = yield* act(`decide ${turn}`, promise(() => work.decideNext(request, host)));
-      if (decided.stop) return decided.stop.code === "confirmation" ? hold(decided) : decided;
+      if (decided.stop?.code === "confirmation" || decided.stop?.held) return hold(decided);
+      if (decided.server !== session.server) {
+        const checked = yield* goOn(`decide ${turn}`, context, decided.stop?.handoff ?? decided.decision?.handoff ?? null);
+        if (checked.stop) return checked;
+        continue;
+      }
+      if (decided.stop) return decided;
+      if (decided.initialized) {
+        session.selection = { ...session.selection, recordExists: true };
+        yield* setProfile(setup, session, session.selection.profile);
+      }
       startLimits ??= decided.limits;
 
       const { handoff, begun } = decided.decision;
       session.since = Math.min(session.since, decided.since, begun?.since ?? Infinity);
       if (begun && begun.run !== run.id) follow(session, begun);
-      // An earlier run began the round before this action, so its agent may still be there. Or T3 Code
-      // went down between two stages, with no agent at work. The task may change during the checks, so
-      // the action is decided again after them.
-      if (!session.cleared || decided.server !== session.server) {
+      // An earlier run began the round before this action, so its agent may still be there. The task
+      // may change during the checks, so the action is decided again after them.
+      if (!session.cleared) {
         const checked = yield* goOn(`decide ${turn}`, context, handoff);
         if (checked.stop) return checked;
         continue;
       }
       const ended = yield* advance({ ...context, decided, turn });
       if (ended.stop) return ended.stop.handoff ? ended : { stop: { ...ended.stop, handoff } };
-      if (["completed", "work"].includes(ended.outcome)) return yield* announce({ setup, decided, outcome: ended.outcome });
+      if (["completed", "work"].includes(ended.outcome)) return yield* announce({ setup, decided, outcome: ended.outcome, profile: session.selection.profile });
     }
   }
 
@@ -219,9 +249,10 @@ export function defineWorkflows({ T3, Effect, Schema }, host) {
   // the workflow clears could hide one that the implementer asked for.
   const hold = ({ stop: stopped }, handoff = null) => ({ stop: { ...stopped, handoff: stopped.handoff ?? handoff, held: true } });
 
-  function* tellHeld(setup, held) {
-    const { handoff } = yield* act("look at the corrections", promise(() => work.readUnfinished({ setup })));
-    return addNotes(held, handoff ? halfway(handoff, held.stop) : null);
+  function* tellHeld(setup, held, runId = null) {
+    const { handoff, profile } = yield* act("look at the corrections", promise(() => work.readUnfinished({ setup, run: runId })));
+    const result = addNotes(held, handoff ? halfway(handoff, held.stop) : null);
+    return profile && !result.stop.profile ? { stop: { ...result.stop, profile } } : result;
   }
   const halfway = (handoff, { byHand }) =>
     `The corrections of ${handoff} are half-way, and nothing was written in the task or in the state.${byHand ? "" : " When this is solved, a new run goes on from there. It uses only an answer that was already saved, so read the implementer's conversation first."}`;
@@ -247,7 +278,7 @@ export function defineWorkflows({ T3, Effect, Schema }, host) {
         children.push(...stopped);
       }
       const since = Math.min(session.since, earlier?.since ?? Infinity);
-      const agents = [{ ...implementerEnd(setup, since, children.filter(isImplementer), session.seen), label: name }];
+      const agents = [{ ...implementerEnd(setup, since, children.filter(isImplementer), session.seen, session.selection?.instances["Claude Code"]), label: name }];
       if (reviewer) agents.push({ setup, ...reviewer, children: children.filter(({ key }) => key === reviewer.seen.key), label: `${name}: the reviewer` });
       const servers = new Set();
       for (const request of agents) {
@@ -257,7 +288,20 @@ export function defineWorkflows({ T3, Effect, Schema }, host) {
       }
       const alone = yield* confirmRestartSetting(name, { afterCrash: cleared });
       if (alone.stop) return hold(alone, handoff);
+      let entry = null;
+      if (session.selection.server !== alone.server) {
+        entry = yield* act(
+          `${name}: account profile`,
+          promise(() => work.selectProfile({ setup, run: run.id, requireRecord: session.selection.recordExists }, host)),
+        );
+        if (entry.stop) return hold(entry, handoff);
+        servers.add(entry.server);
+      }
       if (servers.add(alone.server).size > 1) continue;
+      if (entry) {
+        session.selection = entry;
+        if (entry.recordExists) yield* setProfile(setup, session, entry.profile);
+      }
       session.server = alone.server;
       session.cleared = true;
       return {};
@@ -278,13 +322,21 @@ export function defineWorkflows({ T3, Effect, Schema }, host) {
   }
 
   // The end that needs nothing from the human now: they only read what was done.
-  function* announce({ setup, decided, outcome }) {
+  function* announce({ setup, decided, outcome, profile }) {
     const { approved, number, limit } = decided.decision;
-    const read = yield* act("notice", promise(() => work.readNotice({ setup, decided, outcome })));
+    const read = yield* act("notice", promise(() => work.readNotice({ setup, decided, outcome, profile })));
     const notice = read.stop ? `The task has its outcome in its file. ${read.stop.reason}` : read;
     const title = `Spartan ${setup.task}: ${outcome === "completed" ? "completed" : "approved, with work left"}`;
     yield* act("notify", promise(() => host.notify(title, notice)));
-    return { task: setup.task, handoff: approved, verdict: "APPROVED", review: `${number} of ${limit}`, outcome, notice };
+    return {
+      task: setup.task,
+      handoff: approved,
+      verdict: "APPROVED",
+      review: `${number} of ${limit}`,
+      outcome,
+      accountProfile: { alias: profile.alias, source: formatSource(profile.source) },
+      notice,
+    };
   }
 
   // One agent's review, correction or closing round. A run makes it once.
@@ -294,9 +346,9 @@ export function defineWorkflows({ T3, Effect, Schema }, host) {
     const reviews = decision.action === "review";
     const role = reviews ? ROLES.review : ROLES.implement;
     const route = reviews ? project.reviewer : project.implementer;
-    const label = stageName(decision);
+    const label = stageName(decision, route);
     const folder = reviews ? setup.copy : setup.repository;
-    const seen = { key: `${run.id}/${label}`, server, title: threadTitle(decision.action, route), child: null, threadId: null, processes: reviews ? [] : session.seen.processes };
+    const seen = { key: `${run.id}/${label}`, server, title: threadTitle(route), child: null, threadId: null, processes: reviews ? [] : session.seen.processes };
     if (!reviews) session.seen = seen;
     const stage = { run, setup, decided, session, command, reviews, role, route, label, folder, seen, server };
     session.stage = stage;
@@ -306,7 +358,7 @@ export function defineWorkflows({ T3, Effect, Schema }, host) {
   }
 
   // Starts the agent, watches it, and makes the checks that end the stage and save its result.
-  function* attempt({ run, setup, decided, reviews, role, route, label, folder, seen, server }) {
+  function* attempt({ run, setup, decided, session, reviews, role, route, label, folder, seen, server }) {
     const { decision } = decided;
     let turned = null; // the links that the copy has in another form
     if (reviews) {
@@ -318,14 +370,16 @@ export function defineWorkflows({ T3, Effect, Schema }, host) {
       ({ turned } = copied);
     }
 
+    const { profile, instances } = session.selection;
+    const instance = instances[route.host];
     const payload = {
-      title: `${runTitle(setup.task, setup.id)}: ${label}`,
+      title: `${runTitle(setup.task, setup.id, profile)}: ${label}`,
       name: label,
       server,
       options: {
         project: folder,
         runtimeMode: role.mode,
-        model: { instanceId: setup.instances[route.host], model: route.model, options: [{ id: role.effortOption, value: route.effort }] },
+        model: { instanceId: instance, model: route.model, options: [{ id: role.effortOption, value: route.effort }] },
         title: seen.title,
         timeout: `${role.hours} hours`,
         brief: briefFor(setup, decided),
@@ -342,7 +396,7 @@ export function defineWorkflows({ T3, Effect, Schema }, host) {
     seen.child = started.child;
 
     const limit = (role.hours + 0.25) * HOUR;
-    const looked = yield* watch({ setup, decision, route, mode: role.mode, label, server, limit, ...started }, seen);
+    const looked = yield* watch({ setup, decision, route, instance, profile, mode: role.mode, label, server, limit, ...started }, seen);
     if (!looked.ended) return looked;
 
     const { outcome, reply, reason, attempts } = looked.ended;
@@ -385,7 +439,13 @@ export function defineWorkflows({ T3, Effect, Schema }, host) {
     if (ended.checked) return addNotes(stop(code, reason, { handoff }), children.stop?.reason);
     let end = children;
     if (reviews) yield* T3.sleep(`${label}: settle`, "15 seconds");
-    else if (!children.stop) end = yield* confirmEnd({ ...implementerEnd(setup, session.since, children, seen), label: `${label}: stopped` }, handoff, END_CHECKS.idle);
+    else if (!children.stop) {
+      end = yield* confirmEnd(
+        { ...implementerEnd(setup, session.since, children, seen, session.selection?.instances["Claude Code"]), label: `${label}: stopped` },
+        handoff,
+        END_CHECKS.idle,
+      );
+    }
     return addNotes(stop(code, reason, { handoff }), yield* tellRefs(stage), end.stop ? notEnded(end.stop.reason) : null);
   }
   const notEnded = (reason) => `HEAD and the refs may still change, because the end of the agent was not confirmed: ${reason}`;
@@ -424,7 +484,13 @@ export function defineWorkflows({ T3, Effect, Schema }, host) {
     let answer = null;
     if (found.run === run.id) {
       const children = yield* act("leave: stop agent", cancelAgents(`${run.id}/`, "The run stopped."));
-      end = children.stop ? children : yield* confirmEnd({ ...implementerEnd(setup, since, children.filter(isImplementer), session.seen), label: "leave" }, handoff, END_CHECKS.idle);
+      end = children.stop
+        ? children
+        : yield* confirmEnd(
+            { ...implementerEnd(setup, since, children.filter(isImplementer), session.seen, session.selection?.instances["Claude Code"]), label: "leave" },
+            handoff,
+            END_CHECKS.idle,
+          );
       if (!children.stop && isOfRound(session.seen, children, run.id, handoff)) answer = { ...session.seen, reply: end.reply };
     } else {
       // The round of an earlier run, which this one may only write in after the three checks.
@@ -444,7 +510,7 @@ export function defineWorkflows({ T3, Effect, Schema }, host) {
     Boolean(key?.startsWith(`${run}/${handoff} implementer`)) && (Boolean(child) || children.some((one) => one.key === key));
   const isImplementer = ({ key }) => key.includes(" implementer ");
 
-  const implementerEnd = (setup, since, children, seen) => ({ setup, since, agent: "Claude Code", children, seen, folder: setup.repository });
+  const implementerEnd = (setup, since, children, seen, instance = null) => ({ setup, since, agent: "Claude Code", instance, children, seen, folder: setup.repository });
 
   const tellLeft = (left) => {
     if (left.stop?.code === "task-changed" || left.changed) return { note: [left.gap, LEFT_CHANGED].filter(Boolean).join(" ") };
@@ -467,7 +533,7 @@ export function defineWorkflows({ T3, Effect, Schema }, host) {
       const children = agents.filter(isImplementer);
       const seen = session?.seen ?? { key: children.at(-1)?.key, title: "implementer", processes: [] };
       const kept = yield* promise(() => work.readKept({ setup, run: id }));
-      const request = implementerEnd(setup, found?.since ?? session?.since ?? kept?.since ?? host.now(), children, seen);
+      const request = implementerEnd(setup, found?.since ?? session?.since ?? kept?.since ?? host.now(), children, seen, session?.selection?.instances["Claude Code"] ?? null);
       let end = {};
       for (let i = 1; i <= END_CHECKS.idle && !end.ended; i += 1) {
         if (i > 1) yield* Effect.sleep("15 seconds");
@@ -483,6 +549,8 @@ export function defineWorkflows({ T3, Effect, Schema }, host) {
       if (session?.server !== host.serverId()) {
         const held = end.ended ? yield* checkSettingAtEnd() : noEnd(end, handoff);
         if (held.stop) return stopMessage(input.task, addNotes(hold(held, handoff), halfway(handoff, held.stop)).stop);
+        const entry = yield* promise(() => work.selectProfile({ setup, run: id, requireRecord: true }, host));
+        if (entry.stop) return stopMessage(input.task, addNotes(hold(entry, handoff), halfway(handoff, entry.stop)).stop);
       }
       const stopped = { code: "cancelled", reason: "The human cancelled the run." };
       const answer = isOfRound(seen, children, id, handoff) ? { ...seen, threadId: end.threadId ?? seen.threadId, reply: end.reply } : null;

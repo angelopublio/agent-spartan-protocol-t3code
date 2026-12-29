@@ -14,7 +14,7 @@ import { git, headingsOf, makeProject } from "./support/project.mjs";
 
 const FIRST = "### Implementation review 1 of 3, HX-004: CHANGES_REQUESTED";
 const SECOND = "### Implementation review 2 of 3, HX-005: APPROVED";
-const REVIEW = "HX-004 reviewer-impl 1 of 3";
+const REVIEW = "HX-004 reviewer.implementation 1 of 3";
 const ROUND = "HX-004 implementer 1 of 3";
 const CLOSING = "HX-005 implementer 1 of 3";
 const LOOP = ["CHANGES_REQUESTED", "APPROVED"];
@@ -22,7 +22,7 @@ const LOOP = ["CHANGES_REQUESTED", "APPROVED"];
 // Each agent, with the points at which it is at work and its result is not saved. `closed` tells that it
 // had already changed the task, which the workflow had not checked.
 const ROLES = {
-  reviewer: { label: REVIEW, title: "reviewer implementation (codex model-astra)", verdicts: LOOP, before: `agent ${REVIEW}: working`, after: [`before ${REVIEW}: look 2`, `before ${REVIEW}: check`] },
+  reviewer: { label: REVIEW, title: "reviewer.implementation (codex model-astra)", verdicts: LOOP, before: `agent ${REVIEW}: working`, after: [`before ${REVIEW}: look 2`, `before ${REVIEW}: check`] },
   corrector: { label: ROUND, title: "implementer (claude opus)", verdicts: LOOP, before: `agent ${ROUND}: start`, after: [`agent ${ROUND}: corrected`, `before ${ROUND}: look 1`, `before ${ROUND}: check`, "before state write 2"] },
   closer: { label: CLOSING, title: "implementer (claude opus)", verdicts: ["APPROVED"], before: `agent ${CLOSING}: start`, after: [`agent ${CLOSING}: closed`, `before ${CLOSING}: check`], closed: true },
 };

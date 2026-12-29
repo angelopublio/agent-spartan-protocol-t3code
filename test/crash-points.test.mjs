@@ -44,7 +44,7 @@ test("a limit change added during the review, cut at each point after it", async
       },
     },
   });
-  await atEachPoint(t, { options, from: "agent HX-004 reviewer-impl 1 of 3: working", least: 12 }, async (project, run) => {
+  await atEachPoint(t, { options, from: "agent HX-004 reviewer.implementation 1 of 3: working", least: 12 }, async (project, run) => {
     assert.equal(run.status, "stopped", run.detail);
     if ((await checkFiles(project, [FIRST])).headings.length === 0) {
       // Not recorded yet: the human confirms the new limit, and the review keeps its own.

@@ -14,7 +14,7 @@ import { headingsOf, makeProject } from "./support/project.mjs";
 
 const KEY = "continueThreadsAfterServerUpdate";
 const PID = 4242;
-const REVIEW = "HX-004 reviewer-impl 1 of 3";
+const REVIEW = "HX-004 reviewer.implementation 1 of 3";
 const ROUND = "HX-004 implementer 1 of 3";
 const CLOSING = "HX-006 implementer 2 of 3";
 const agentsOf = (events) => events.filter((event) => event.startsWith("agent HX"));
