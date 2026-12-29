@@ -96,8 +96,9 @@ function findSections(text) {
 // Code, fenced or indented by four columns, is an example and not a declaration.
 // Its lines become blank rather than disappear, so the tables around it stay
 // separate. As in Markdown, a fence closes with at least as many of the same
-// character, or at the end of the text.
-function blankCodeBlocks(lines) {
+// character, or at the end of the text. `indented: false` keeps indented lines,
+// for text where they are nested list items.
+export function blankCodeBlocks(lines, { indented: blankIndented = true } = {}) {
   let fence = null;
   return lines.map((line) => {
     if (fence) {
@@ -106,7 +107,7 @@ function blankCodeBlocks(lines) {
       return "";
     }
     fence = line.match(/^ {0,3}(`{3,}(?=[^`]*$)|~{3,})/)?.[1] ?? null;
-    const indented = /^( {4}| {0,3}\t)/.test(line);
+    const indented = blankIndented && /^( {4}| {0,3}\t)/.test(line);
     return fence || indented ? "" : line;
   });
 }

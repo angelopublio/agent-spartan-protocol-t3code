@@ -1,0 +1,88 @@
+// Stand-in agents. They know only what a real one would: the text of their brief and the files it
+// names. `on` lets a test add behavior at a named point, and every point is also a place where
+// the server can go down. The implementer is a `corrector` or, in the closing round, a `closer`.
+
+import { mkdir, readFile, writeFile } from "node:fs/promises";
+import path from "node:path";
+
+import { CORRECTED, writeWhole } from "./project.mjs";
+
+/**
+ * @param {object} options
+ * @param {string[]} options.verdicts What the reviewer returns, one for each handoff it reviews.
+ * @param {string} [options.body] What the reviewer writes before its closing lines.
+ * @param {Record<string, (request: object) => Promise<unknown>>} [options.on] Code to run at a point, such as `reviewer: working`.
+ * @param {(text: string, handoff: string) => string} [options.close] How the closing round leaves the task.
+ */
+export function standIns({ verdicts, body = "Findings of the review.", on = {}, close = complete }) {
+  const given = new Map();
+  const left = [...verdicts];
+  return async (options, api) => {
+    const { brief } = options;
+    const role = options.runtimeMode !== "auto" ? "reviewer" : brief.includes("SPARTAN-RESULT") ? "corrector" : "closer";
+    const reach = async (point) => {
+      const special = await on[`${role}: ${point}`]?.({ options, ...api });
+      await api.at(point);
+      return special;
+    };
+    if (role === "corrector") return correct(options, api, reach);
+    if (role === "closer") return closeTask(options, api, reach, close);
+
+    const handoff = brief.match(/^SPARTAN-HANDOFF: (HX-\d+)$/m)[1];
+    // A repeated review of the same handoff returns the same verdict.
+    if (!given.has(handoff)) given.set(handoff, left.shift());
+    return review(options, api, reach, body, given.get(handoff));
+  };
+}
+
+async function review(options, api, reach, body, verdict) {
+  await reach("start");
+  // A review takes longer than the first look at it.
+  await api.wait();
+  await api.wait();
+  await mkdir(path.join(options.project, "coverage"), { recursive: true });
+  await writeFile(path.join(options.project, "coverage/report.txt"), "made by the checks\n");
+  const special = await reach("working");
+  const lines = options.brief.match(/^SPARTAN-(HANDOFF|EXECUTION): .*$/gm).join("\n");
+  return special ?? { outcome: "done", value: `${body}\n\n${lines}\nSPARTAN-VERDICT: ${verdict}\n` };
+}
+
+const handoffIn = (brief) => brief.match(/^Handoff: (HX-\d+)$/m)[1];
+
+async function correct(options, api, reach) {
+  await reach("start");
+  await api.wait();
+  await writeFile(path.join(options.project, "src/last-items.mjs"), CORRECTED);
+  const special = await reach("corrected");
+  return special ?? { outcome: "done", value: `The work is done.\n\n${summaryText(handoffIn(options.brief))}` };
+}
+
+/** The summary that ends a correction. */
+export const summaryText = (handoff, { result = "DONE", work = "- F1: a count of 0 returns an empty list.", evidence = "- `npm test`: 2 passed.", blocker = null } = {}) =>
+  `SPARTAN-RESULT: ${result}
+SPARTAN-WORK-COMPLETED:
+${work}
+SPARTAN-EVIDENCE:
+${evidence}
+${blocker === null ? "" : `SPARTAN-BLOCKER:\n${blocker}\n`}SPARTAN-END: ${handoff}`;
+
+async function closeTask(options, api, reach, close) {
+  const taskFile = options.brief.match(/^Task \d+: (.+)$/m)[1];
+  await reach("start");
+  await api.wait();
+  await writeWhole(taskFile, close(await readFile(taskFile, "utf8"), handoffIn(options.brief)));
+  const special = await reach("closed");
+  return special ?? { outcome: "done", value: "Done." };
+}
+
+/** The task as a closing round completes it. */
+export function complete(text, handoff) {
+  const fields = { status: "completed", phase: "complete", next_role: "human-operator", handoff_id: handoff, next_handoff_id: "none" };
+  return setFields(text, fields)
+    .replaceAll("- [ ]", "- [x]")
+    .replace(/(## Next Action\n\n)[\s\S]*$/, "$1No follow-up work is identifiable.\n\n## Next Handoff\n\nNo proposal is outstanding.\n");
+}
+
+export function setFields(text, fields) {
+  return Object.entries(fields).reduce((now, [name, value]) => now.replace(new RegExp(`^${name}: .*$`, "m"), `${name}: ${value}`), text);
+}

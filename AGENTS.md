@@ -23,10 +23,11 @@ This repository connects the [Agent Spartan Protocol](https://github.com/angelop
 | arbiter.plan | Antigravity | personal | gemini-4-neon | high |
 | implementer | Claude Code | personal | claude-opus-5-6 | high |
 | reviewer.implementation | Codex | personal | gpt-6.3-astra | medium |
+| arbiter.implementation | Grok Build | personal | grok-4.7 | high |
 
 `personal` is an alias for a sign-in prepared outside this repository. It is not an account or a credential.
 
-No arbiter is bound for the implementation. When the implementation reaches its review limit with changes still requested, stop for the human.
+The implementation review workflow never starts an arbiter. When the implementation reaches its review limit with changes still requested, the workflow stops for the human, who decides whether to start the arbitration with the bound arbiter.
 
 ## Spartan tasks
 
@@ -34,3 +35,15 @@ Storage: external
 Review cycles: 3
 
 Task files are written in English and live outside this repository, in the folder set by the local Git setting `spartan.opsRoot`. If it is not set, stop and ask the human.
+
+In a task's `## Review`, each review and each arbitration of a plan is one heading, in exactly one of these forms, with its findings and execution below it:
+
+```text
+### <Plan|Implementation> review <n> of <limit>, HX-NNN: <APPROVED|CHANGES_REQUESTED>
+### <Plan|Implementation> review not counted, HX-NNN: BLOCKED
+### Plan arbitration, HX-NNN: <APPROVED|CHANGES_REQUESTED|BLOCKED>
+```
+
+`n` starts at 1 in each phase and has no gaps, and the section has no other `###` heading. Compaction may shorten the text below a heading, but never removes, merges or rewords the heading. The [README](README.md#review-entries) has the details and the form of a limit record.
+
+When the implementation review workflow started your round, it writes these entries itself. Edit the task file only if the round's prompt says so.

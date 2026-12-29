@@ -1,0 +1,579 @@
+// The work of the workflow's own steps. Each function runs inside one step and returns plain data:
+// `{ stop }` ends the run, and `{ interrupted }` means that T3 Code went down during the stage.
+
+import { createHash } from "node:crypto";
+import { readFile } from "node:fs/promises";
+import path from "node:path";
+
+import { changedInCopy, changedParts, findCopyProblem, findNestedRepository, git, gitSetting, PROJECT, readOriginal, readRefState, realFolder } from "./checkout.mjs";
+import { checkReply, keepRefusedReply, listReplies, namesIn, readSummary, storeReply } from "./replies.mjs";
+import { checkClosed, decide, ENDS, findGap, findMissing, findUnconfirmedLimit, foreignState, isSaved, LEFT, limitRecords, readProject, tellsRound } from "./rules.mjs";
+import { stop } from "./stops.mjs";
+import { isOnlyLaterLimitChange, isSuggestion, parseTask, readReviewCycles, sectionText } from "./task-file.mjs";
+import { commit, hashOf, placeOfState, readState } from "./task-store.mjs";
+import { blockCorrection, issueReview, readOwnStop, recordReview, resumeCorrection, stopCorrection } from "./task-text.mjs";
+
+const TASKS = "spartan/tasks";
+const NOTICE = "Asking about each action:";
+const ENDED = ["completed", "stopped", "skipped", "cancelled"];
+
+/**
+ * Whether T3 Code leaves an interrupted agent alone after a restart: `{ off }`, a stop, or only a
+ * reason to look again, when the server has just started.
+ */
+export async function checkRestartSetting({ afterCrash }, host) {
+  const server = host.serverId();
+  const { on, where, unreadable, early } = await host.restartSetting();
+  if (on === false) return { server, off: true };
+  if (early) return { server, reason: unreadable };
+  return restartStop(on ? `"Continue threads after restarts" is on in T3 Code, ${where}.` : `"Continue threads after restarts" cannot be read safely. ${unreadable}`, { afterCrash });
+}
+
+export function restartStop(problem, { afterCrash }) {
+  const why = "With it on, T3 Code resumes an agent by itself after a crash, while this workflow decides, and two agents could change the same files.";
+  const how = "Turn it off in Settings, Maintenance, for all projects and for each one.";
+  const earlier = afterCrash ? " T3 Code went down during this run and may have resumed the earlier agent: check its thread, and stop it if it is working." : "";
+  return stop("settings", `${problem} ${why} ${how}${earlier}`);
+}
+
+/** Reads the input and the local settings. Nothing here depends on the state of the task. */
+export async function prepare({ repository: given, task }, host) {
+  if (!/^\d{4}$/.test(task)) return stop("settings", `The task "${task}" is not a four-digit number.`);
+  if (!path.isAbsolute(given)) return stop("settings", `The repository "${given}" is not an absolute path.`);
+  const repository = await realFolder(given);
+  if ((await realFolder((await git(repository, "rev-parse", "--show-toplevel")).trimEnd())) !== repository) {
+    return stop("settings", `${repository} is not the top folder of a checkout.`);
+  }
+  const nested = await findNestedRepository(repository);
+  if (nested) return stop("settings", `The checkout holds another repository, ${nested}, which is not supported.`);
+
+  const settings = {};
+  for (const name of ["opsRoot", "t3Context", "t3Codex", "t3Claude", "t3ReviewCopies"]) {
+    settings[name] = await gitSetting(repository, `spartan.${name}`);
+    if (settings[name] === null) return stop("settings", `The local Git setting \`spartan.${name}\` is not set.`);
+  }
+  // A relative path would be read from the folder of the T3 Code server.
+  const command = (await gitSetting(repository, "spartan.t3Command")) ?? "t3";
+  const paths = { opsRoot: settings.opsRoot, t3ReviewCopies: settings.t3ReviewCopies, ...(command.includes("/") ? { t3Command: command } : {}) };
+  for (const [name, value] of Object.entries(paths)) {
+    if (!path.isAbsolute(value)) return stop("settings", `The local Git setting \`spartan.${name}\` is "${value}"; expected an absolute path${name === "t3Command" ? " or a name without a folder" : ""}.`);
+  }
+  const opsRoot = await realFolder(settings.opsRoot);
+  if (opsRoot === repository || opsRoot.startsWith(`${repository}/`) || repository.startsWith(`${opsRoot}/`)) {
+    return stop("settings", "The operations root and the code repository must be outside each other.");
+  }
+  const copy = await realFolder(path.join(settings.t3ReviewCopies, "review-1"));
+  const problem = findCopyProblem(copy, { repository, opsRoot, temporaryFolders: await host.temporaryFolders() });
+  if (problem) return stop("settings", problem);
+
+  const files = (await namesIn(path.join(opsRoot, TASKS))).filter((name) => name.startsWith(`${task}-`) && name.endsWith(".md"));
+  if (files.length !== 1) return stop("settings", `The operations root has ${files.length} task files numbered ${task}; expected one.`);
+  const taskPath = `${TASKS}/${files[0]}`;
+  const taskFile = path.join(opsRoot, taskPath);
+
+  // Worktrees share their refs, so they also share the place in the queue.
+  const shared = await realFolder(path.resolve(repository, (await git(repository, "rev-parse", "--git-common-dir")).trimEnd()));
+  return {
+    task,
+    id: parseTask(await readFile(taskFile, "utf8")).meta.id ?? null,
+    repository,
+    taskPath,
+    taskFile,
+    repliesFolder: path.join(opsRoot, ".spartan-t3code", task),
+    stateFile: path.join(opsRoot, ".spartan-t3code", `${task}-state.json`),
+    copy,
+    context: settings.t3Context,
+    instances: { Codex: settings.t3Codex, "Claude Code": settings.t3Claude },
+    command,
+    pool: `spartan ${createHash("sha256").update(shared).digest("hex").slice(0, 12)}`,
+  };
+}
+
+/** Decides the next stage, and records the original, the refs and the T3 Code server it starts with. */
+export async function decideNext({ setup, run, confirmedLimit, startLimits }, host) {
+  const server = host.serverId();
+  const project = readProject(await readFile(path.join(setup.repository, "AGENTS.md"), "utf8"), setup.context);
+  if (project.stop) return project;
+  const original = await readOriginal(setup);
+  const decision = decide({
+    run,
+    text: original.task,
+    taskPath: setup.taskPath,
+    replies: await listReplies(setup.repliesFolder),
+    project,
+    confirmedLimit,
+    startLimits,
+    state: await readState(setup.stateFile),
+    stateFile: setup.stateFile,
+    foreign: (await placeOfState(setup.stateFile)) === "foreign",
+    code: original,
+  });
+  if (decision.stop) return decision;
+  return { decision, project, original, limits: limitRecords(original.task), server, since: host.now(), today: dayOf(host.now()) };
+}
+
+// The local date, as the frontmatter has it. It is decided once, so that a write that runs again
+// after a crash gives the same text.
+function dayOf(time) {
+  const date = new Date(time);
+  return [date.getFullYear(), date.getMonth() + 1, date.getDate()].map((part) => String(part).padStart(2, "0")).join("-");
+}
+
+const partsOf = (original) => Object.fromEntries(PROJECT.map((part) => [part, original[part]]));
+
+const taskChanged = (handoff) =>
+  stop("task-changed", "The task file was changed by another hand, and the workflow wrote nothing in it.", { handoff });
+
+// What the workflow is about to write must itself be a task that it can read.
+function findBroken(after, handoff) {
+  const { problems } = parseTask(after);
+  return problems.length > 0 ? stop("unexpected", `The task was not written, because the result would not be whole. ${problems.join(" ")}`, { handoff }) : null;
+}
+
+// One write of the task with the state for going on after it. When this same write was cut before
+// it reached the task, its state is already there and stays as it was.
+async function write(setup, { handoff, before, after, state }, host) {
+  const broken = findBroken(after, handoff);
+  if (broken) return broken;
+  if ((await placeOfState(setup.stateFile)) === "foreign") {
+    return stop("state", foreignState(setup.stateFile), { handoff });
+  }
+  const next = { handoff, ...state, from: hashOf(before), expected: hashOf(after) };
+  const kept = await readState(setup.stateFile);
+  const isThere = ["run", "kind", "from", "expected"].every((name) => kept?.[name] === next[name]) && !findGap(kept, handoff);
+  return (await commit(setup, { before, after, state: isThere ? null : next }, host)) ? null : taskChanged(handoff);
+}
+
+/**
+ * Records a stored reply with what follows from it, or takes up a correction that the workflow had
+ * stopped. It looks at the task first, so after a crash it writes only what is not there yet.
+ */
+export async function record({ setup, decided, run }, host) {
+  const { decision, project, original, today } = decided;
+  const { action, handoff, then, number, limit } = decision;
+  const now = await readOriginal(setup);
+  const reply = (await listReplies(setup.repliesFolder)).find((stored) => stored.handoff === handoff)?.text;
+  const after =
+    action === "resume"
+      ? resumeCorrection(original.task, { decision, today })
+      : recordReview(original.task, { decision, reply, project, taskPath: setup.taskPath, today });
+
+  // The correction that this write begins, for a stop that finds no state of it.
+  const begins = action === "resume" || then === "correct";
+  const round = begins ? { handoff, run, since: decided.since, kind: "recorded", from: hashOf(after), expected: hashOf(after) } : null;
+  const state = await readState(setup.stateFile);
+
+  if (now.task === original.task) {
+    const changed = changedParts(original, now);
+    if (changed.length > 0) return stop("original-changed", `The original changed before the review was recorded: ${changed.join(", ")}.`, { handoff });
+    if (action === "resume") {
+      const missing = findMissing(state, { action, handoff, text: now.task, code: now });
+      if (missing) return stop("resume", `The corrections of ${handoff} were not taken up. ${missing}`, { handoff });
+    } else if ((await placeOfState(setup.stateFile)) === "own") {
+      // A state that is not whole cannot tell whether an earlier run was about to make this write.
+      const gap = findGap(state, state.handoff);
+      if (gap) return stop("resume", `The review of ${handoff} was not recorded. ${gap} The state is in ${setup.stateFile}. Move that file away, and a new run records the review from its stored reply.`, { handoff });
+      if (state.handoff === handoff && state.kind !== GIVEN_UP && ![state.from, state.expected].includes(hashOf(now.task))) return giveUp(setup, handoff, host);
+    }
+    const kind = action === "resume" ? "resumed" : { correct: "recorded", close: "closing" }[then] ?? "ended";
+    const kept = { kind, run, since: decided.since, project: partsOf(now), partial: Boolean(decision.partial) };
+    const failed = await write(setup, { handoff, before: original.task, after, state: kept }, host);
+    if (failed?.stop.code === "task-changed" && action === "record") return giveUp(setup, handoff, host);
+    if (failed) return failed;
+  } else if (now.task !== after) {
+    return action === "record" ? giveUp(setup, handoff, host) : taskChanged(handoff);
+  } else if (begins || then === "close") {
+    // The write was made, and T3 Code went down before this step ended.
+    const missing = findMissing(state, { action: begins ? "correct" : "close", handoff, text: after, code: now });
+    if (missing) return { ...stop("resume", `T3 Code went down while the review of ${handoff} was being recorded. ${missing}`, { handoff }), round };
+  }
+  if (then === "blocked") return stop("blocked", "The reviewer returned BLOCKED. It is recorded and not counted.", { handoff });
+  if (then === "limit") {
+    return stop("limit-reached", `Review ${number} of ${limit} requested changes, it is recorded, and no other review fits. No arbiter is used for the implementation.`, { handoff });
+  }
+  return { outcome: "recorded", round };
+}
+
+// Another hand changed the task before a review was recorded. The human is told once: the write is
+// given up, and their next run records the stored reply in the task as it is then.
+const GIVEN_UP = "given-up";
+async function giveUp(setup, handoff, host) {
+  const state = await readState(setup.stateFile);
+  if (state?.handoff === handoff) await host.replaceFile(setup.stateFile, JSON.stringify({ ...state, kind: GIVEN_UP }));
+  return taskChanged(handoff);
+}
+
+// Makes the write that a saved state holds, when it did not reach the task. False when the task is
+// neither the one before it nor the one after it.
+async function complete(setup, { from, after }, host) {
+  const text = await readFile(setup.taskFile, "utf8");
+  return text === after || (hashOf(text) === from && (await host.replaceFile(setup.taskFile, after, text)));
+}
+
+/** Goes on from the end of a correction that was saved: what its implementer answered, or the block of a stop. */
+export async function finishCorrection({ setup, decided }, host) {
+  const { handoff } = decided.decision;
+  const state = await readState(setup.stateFile);
+  if (!isSaved(state, handoff)) return stop("resume", `The end of the corrections of ${handoff} was saved, and it cannot be read any more.`, { handoff });
+  if (!(await complete(setup, state, host))) return taskChanged(handoff);
+  return state.kind === "refused" ? stop("blocked", `The corrections are not finished, and the task is blocked. ${sectionText(state.after, "Blockers")}`, { handoff }) : { outcome: "finished" };
+}
+
+/**
+ * Makes this run the one that answers for a round that an earlier run began. That run's agent may
+ * have worked until its end was confirmed, so everything is compared again. A correction may have
+ * partial edits, which its implementer is told of.
+ */
+export async function takeOver({ setup, decided, run }, host) {
+  const { action, handoff, approved, partial = false } = decided.decision;
+  const state = await readState(setup.stateFile);
+  const now = await readOriginal(setup);
+  if (now.task !== decided.original.task) return taskChanged(handoff);
+  // The approval names the state of its closing round.
+  const request = action === "close" ? { action, handoff: approved, code: now } : { action, handoff };
+  const missing = findMissing(state, { ...request, text: now.task });
+  if (missing) return stop("resume", `The round of ${handoff} cannot go on. ${missing}`, { handoff });
+  const refs = tellRefChange(state.project, now);
+  if (refs) return stop("refs-changed", refs, { handoff });
+  await host.replaceFile(setup.stateFile, JSON.stringify({ ...state, run, partial }));
+  return { outcome: "taken" };
+}
+
+/** What a run knows by itself of the correction it conducts: enough to block the task after a stop. */
+export const roundOfRun = ({ decision, original }, run) => {
+  const task = hashOf(original.task);
+  return { handoff: decision.handoff, run, since: decision.begun.since, kind: "recorded", from: task, expected: task };
+};
+
+// The state kept for the task's round or, when it is gone or cannot tell the round, what the run knows.
+async function readRound(setup, handoff, round) {
+  const state = await readState(setup.stateFile);
+  return tellsRound(state, handoff) ? state : round?.handoff === handoff ? round : null;
+}
+
+// Whether the task shows a correction half-way: active and with no handoff.
+function isHalfway({ meta, entries }) {
+  const last = entries.at(-1);
+  return meta.status === "active" && meta.next_handoff_id === "none" && last?.handoff === meta.handoff_id && last.phase === "implementation" && last.verdict === "CHANGES_REQUESTED";
+}
+
+/** What a run that wrote nothing tells about the corrections, when they are half-way in the task or left as a block. */
+export async function readUnfinished({ setup }) {
+  const text = await readFile(setup.taskFile, "utf8");
+  const task = parseTask(text);
+  const own = task.meta.status === "blocked" ? readOwnStop(sectionText(text, "Blockers")) : null;
+  return { handoff: own?.handoff ?? (isHalfway(task) ? task.meta.handoff_id : null) };
+}
+
+/**
+ * The correction that the task shows half-way: its round, with the task and the date for the write
+ * that leaves it, and why the limit of this run would not be confirmed for it. `{ left }` when that
+ * write is already made, with its kind, `{ changed }` when another hand was in the task meanwhile, `{ lost }` when
+ * nothing tells which round it is, or null when there is none.
+ */
+export async function findHalfway({ setup, round = null, confirmedLimit = null }, host) {
+  const text = await readFile(setup.taskFile, "utf8");
+  const task = parseTask(text);
+  const { problems, meta } = task;
+  const halfway = isHalfway(task);
+  const state = await readRound(setup, meta.handoff_id, round);
+  if (!state) return halfway ? { lost: true } : null;
+  const { handoff, run, since, kind } = state;
+  if (LEFT.includes(kind) && state.expected === hashOf(text)) return { run, left: kind };
+  if (!["recorded", "resumed", ...ENDS].includes(kind) || (!halfway && problems.length === 0)) return null;
+  if (![state.from, state.expected].includes(hashOf(text))) {
+    // The run tells of its own round by itself. What it keeps for another one may have a commit to tell of.
+    return { changed: true, run, gap: state === round ? null : (findGap(state, handoff) ?? tellRefChange(state.project, await readRefState(setup.repository))) };
+  }
+  const agentsText = await readFile(path.join(setup.repository, "AGENTS.md"), "utf8").catch(() => "");
+  const project = readProject(agentsText, setup.context);
+  const unconfirmed = findUnconfirmedLimit(task, readReviewCycles(agentsText), confirmedLimit);
+  return { handoff, run, since, text, today: dayOf(host.now()), project: project.stop ? null : project, unconfirmed };
+}
+
+/**
+ * Leaves a correction that stopped half-way as a block for the human, once its agent has ended. An end
+ * that was already saved is the one that is left. When the implementer had answered that it did not
+ * finish, that answer is the block, which no run clears. `answer` has its reply, its conversation and
+ * the server on which it worked: once that one went down, a reply that was not saved is only told about.
+ */
+export async function leaveHalfway({ setup, found, stopped: { code, reason }, confirmed, answer = null }, host) {
+  const { handoff, run, since, text, today, project } = found;
+  // A kept state that is not whole is replaced by the one of this stop, and the human is told. It may have
+  // held an answer or an end that nobody confirmed, so no run clears the block that comes in its place.
+  const kept = (await placeOfState(setup.stateFile)) === "own" ? await readState(setup.stateFile) : null;
+  const now = await readOriginal(setup);
+  const gap = kept && findGap(kept, kept.handoff);
+  // The state of this stop also replaces the refs that the round is compared with, so a commit is told now.
+  const problem = gap || (kept?.handoff === handoff ? tellRefChange(kept.project, now) : null);
+  const tell = (...notes) => notes.filter((one) => one && !reason.includes(one)).join(" ") || null;
+  if (isSaved(kept, handoff)) return { ...((await complete(setup, kept, host)) ? { left: kept.kind } : { changed: true }), gap: tell(problem) };
+  const gone = answer !== null && answer.server !== host.serverId() ? tellUnread(answer) : null;
+  const untold = tell(problem, gone);
+  const stopped = { code, reason: untold ? `${reason} ${untold}` : reason, confirmed, whole: !gap };
+  const said = gone || typeof answer?.reply !== "string" ? null : readAnswer(answer.reply, handoff);
+  const kind = said?.refused ? "refused" : confirmed && !gap ? "stopped" : "unconfirmed";
+  const after =
+    kind === "refused"
+      ? blockCorrection(text, { decision: { handoff }, ...said, project, today, stopped })
+      : stopCorrection(text, { handoff, ...stopped, today });
+  if (now.task !== text) return { changed: true, gap: untold };
+  const state = { kind, run, since, project: partsOf(now), partial: true, after };
+  return { ...((await write(setup, { handoff, before: text, after, state }, host)) ?? { left: kind }), gap: untold };
+}
+
+/** What the human must know of an agent that T3 Code interrupted: its answer, if any, was not used. */
+export const tellUnread = ({ title, threadId }) =>
+  `Read its conversation in T3 Code first, "${title}" (${threadId ? `thread ${threadId}` : "its thread was not seen yet"}): the agent may have answered, even BLOCKED, and the workflow did not use that.`;
+
+// What the implementer answered at the end of a correction, and whether it leaves it unfinished.
+function readAnswer(reply, handoff) {
+  const summary = readSummary(reply, handoff);
+  const refused = !summary.ok || summary.result !== "DONE";
+  return { summary, refused, reason: summary.ok ? summary.blocker : `Its summary is not valid. ${summary.reason}` };
+}
+
+/** `null` while the server that started the stage is still the same one. */
+export function findInterruption(server, host) {
+  const now = host.serverId();
+  return now === server ? null : { interrupted: now };
+}
+
+/**
+ * How the agent's run is going: `{ working }`, `{ ended }` with what the agent returned, a stop,
+ * or `{ unreadable }` when T3 Code did not answer.
+ */
+export async function look({ setup, decision, route, mode, label, child, server, startedAt, limit }, host) {
+  const interrupted = findInterruption(server, host);
+  if (interrupted) return interrupted;
+  const { handoff } = decision;
+  try {
+    const { run, steps } = await host.showRun(setup.command, child);
+    const step = steps.find(({ kind, name }) => kind === "agent" && name === label);
+    const threadId = step?.threadId ?? null;
+    const thread = threadId ? await host.showThread(setup.command, threadId) : null;
+    // What the thread shows is told also when its processes cannot be read.
+    let unread = null;
+    const processes = threadId ? await host.agentProcesses({ host: route.host, threadId }).catch((error) => ((unread = error), [])) : [];
+    const seen = { threadId, processes };
+    const ended = ENDED.includes(run.status) || run.status === "paused";
+
+    const wrong = thread && findWrongThread(thread, { instance: setup.instances[route.host], route, mode });
+    const requests = thread?.thread.pendingRequestCount;
+    // It comes before everything else, also when the run has ended or is paused.
+    if (isCount(requests) && requests > 0) {
+      return { ...seen, ...stop("request", `The agent asked for an approval or an answer. The workflow did not answer.${wrong ? ` ${wrong}` : ""}`, { handoff }) };
+    }
+    if (wrong) return { ...seen, ...stop("mode", wrong, { handoff }) };
+    if (thread && !isCount(requests)) return { ...seen, ...stop("unexpected", "T3 Code does not show whether the agent asks for something.", { handoff }) };
+    if (unread) throw unread;
+    const attempts = step?.attempts;
+    if (ended) {
+      const result = run.status === "completed" ? run.result : { outcome: "failed", reason: run.detail ?? `The agent's run is ${run.status}.` };
+      // A result counts only with the thread that was checked above, and with the number of its tries.
+      const isKnown = result?.outcome === "failed" || (result?.outcome === "done" && typeof result.reply === "string" && thread && isCount(attempts) && attempts > 0);
+      if (!isKnown) return { ...seen, ...stop("unexpected", "The agent ended, and T3 Code does not show its step, its thread, how many tries it had or its reply, so nothing that it answered was used.", { handoff }) };
+      return { ...seen, ended: { ...result, attempts: attempts ?? null } };
+    }
+    if (attempts > 1) return { ...seen, ...stop("second-try", "The agent's turn died, and T3 Code started it again by itself.", { handoff }) };
+    if (host.now() - startedAt > limit) return { ...seen, ...stop("agent-failed", "The agent went past its time limit.", { handoff }) };
+    return { ...seen, working: true };
+  } catch (error) {
+    return { unreadable: String(error?.message ?? error) };
+  }
+}
+
+const isCount = (value) => Number.isInteger(value) && value >= 0;
+
+function findWrongThread({ thread, messages }, { instance, route, mode }) {
+  const expected = { providerInstanceId: instance, model: route.model, runtimeMode: mode };
+  for (const [field, value] of Object.entries(expected)) {
+    if (thread[field] !== value) return `The agent's thread has the ${field} "${thread[field]}"; expected "${value}".`;
+  }
+  const notice = messages.find(({ role, text }) => role === "system" && text.trimStart().startsWith(NOTICE));
+  return notice ? `Auto is not available. T3 Code says: ${notice.text.trim()}` : null;
+}
+
+// The parts of the original that a review left different, apart from the one change that is allowed: a
+// limit for later reviews.
+async function changedByReview(setup, { original, decision, project }) {
+  const now = await readOriginal(setup);
+  const allowed = isOnlyLaterLimitChange(original.task, now.task, decision.number, project.cycles);
+  return changedParts(allowed ? { ...original, task: now.task } : original, now);
+}
+
+/** The checks that end a review. Only a reply that passes all of them is stored. */
+export async function checkReview({ setup, decided, server, copy, turned, reply, attempts }, host) {
+  const { handoff } = decided.decision;
+  const interrupted = findInterruption(server, host);
+  if (interrupted) {
+    // This same step stored it, and T3 Code went down before the step ended.
+    const stored = (await listReplies(setup.repliesFolder)).find((one) => one.handoff === handoff);
+    return stored?.text === reply ? { outcome: "stored" } : interrupted;
+  }
+  const refuse = async (code, reason) => {
+    const kept = await keepRefusedReply(setup.repliesFolder, handoff, reply);
+    return stop(code, `${reason} The reply was not used and is kept in ${kept}.`, { handoff });
+  };
+
+  const parts = await changedByReview(setup, decided);
+  const changed = parts.length > 0 ? `The original changed during the review: ${parts.join(", ")}.` : "";
+  if (attempts > 1) return refuse("second-try", `The reviewer's turn died, and the reply came from a second try that T3 Code made by itself. ${changed}`.trim());
+  if (changed) return refuse("original-changed", changed);
+  const files = await changedInCopy(setup.repository, copy, turned);
+  if (files.length > 0) return refuse("copy-changed", `Files under review changed in the reviewer's copy: ${files.slice(0, 10).join(", ")}.`);
+  const checked = checkReply(reply, { handoff, route: decided.project.reviewer });
+  if (!checked.ok) return refuse("reply-refused", checked.reason);
+  if (!(await storeReply(setup.repliesFolder, handoff, reply))) return refuse("state", `Another reply is already stored for ${handoff}.`);
+  return { outcome: "stored" };
+}
+
+// The implementer's round began with the project that was kept with it, also when another run began it.
+const findRefChange = ({ original, decision: { action, begun } }, now) => tellRefChange(action === "review" ? original : (begun?.project ?? original), now);
+
+function tellRefChange(before, now) {
+  const changed = changedParts(before, now, ["head", "refs"]);
+  return changed.length > 0 ? `The round changed ${changed.join(" and ")} of the code repository.` : null;
+}
+
+/** The check that a round which failed still gets, also after a crash: no commit and no push that shows in a ref. */
+export async function checkRefs({ setup, decided, server }, host) {
+  if (findInterruption(server, host)) return { note: "HEAD and the refs were not checked, because T3 Code went down." };
+  return { note: findRefChange(decided, await readRefState(setup.repository)) };
+}
+
+/** What the kept state tells of the last round of a run, or null when it is not whole or of another run. */
+export async function readKept({ setup, run }) {
+  const state = await readState(setup.stateFile);
+  return findGap(state, state?.handoff) || state.run !== run ? null : { since: state.since, project: state.project };
+}
+
+/**
+ * The same check after the human cancelled the run, with what its last stage began with. A server that
+ * has just started does not know that, and then the kept state tells it.
+ */
+export async function checkCancelledRefs({ setup, decided, kept }) {
+  const now = await readRefState(setup.repository);
+  if (decided) return { note: findRefChange(decided, now) };
+  return { note: kept ? tellRefChange(kept.project, now) : "HEAD and the refs were not checked, because nothing is left to compare them with." };
+}
+
+function findRoundProblem(decided, now) {
+  const { handoff } = decided.decision;
+  const refs = findRefChange(decided, now);
+  if (refs) return stop("refs-changed", refs, { handoff });
+  return now.replies === decided.original.replies ? null : stop("state", "The round changed the stored replies.", { handoff });
+}
+
+/**
+ * The checks that end a correction, and the write of what its implementer answered, which issues the
+ * next review or blocks the task. The state holds that write before the task has it.
+ */
+export async function checkCorrection({ setup, decided, server, reply, run }, host) {
+  const { decision, project, original, today } = decided;
+  const { handoff, begun } = decision;
+  const { summary, refused, reason } = readAnswer(reply, handoff);
+  const request = { decision, summary, project, taskPath: setup.taskPath, today };
+  const after = refused ? blockCorrection(original.task, { ...request, reason }) : issueReview(original.task, request);
+  const end = refused
+    ? stop(summary.ok ? "blocked" : "unfinished", `The implementer did not finish the corrections, and the task is blocked. ${reason}`, { handoff })
+    : { outcome: "next" };
+
+  const interrupted = findInterruption(server, host);
+  if (interrupted) {
+    // This same step may have saved the end before T3 Code went down. Then the round has ended, and a
+    // write that did not reach the task is made after the checks.
+    const state = await readState(setup.stateFile);
+    return isSaved(state, handoff) && state.run === run && state.after === after ? end : interrupted;
+  }
+  const now = await readOriginal(setup);
+  const problem = findRoundProblem(decided, now);
+  if (problem) return problem;
+  if (now.task !== original.task) return taskChanged(handoff);
+  const state = { kind: refused ? "refused" : "finished", run, since: begun.since, project: partsOf(now), partial: refused, after };
+  return (await write(setup, { handoff, before: original.task, after, state }, host)) ?? end;
+}
+
+/** The end of the closing round, in which only the task may change. */
+export async function checkClosing({ setup, decided, server }, host) {
+  const interrupted = findInterruption(server, host);
+  if (interrupted) return interrupted;
+  const now = await readOriginal(setup);
+  const { decision, original, project } = decided;
+  const { handoff } = decision;
+  const problem = findRoundProblem(decided, now);
+  if (problem) return problem;
+  const changed = changedParts(original, now, PROJECT);
+  if (changed.length > 0) return stop("unfinished", `The closing round may change only the task, and it changed ${changed.join(", ")}.`, { handoff });
+  const closed = checkClosed({ before: original.task, after: now.task, decision, taskPath: setup.taskPath, host: project.implementer.host });
+  if (!closed.ok) return stop("unfinished", `The closing round did not end in one of its three ways. ${closed.reason}`, { handoff });
+  if (closed.outcome === "blocked") return stop("blocked", `The closing round blocked the task. ${sectionText(now.task, "Blockers")}`, { handoff });
+  return { outcome: closed.outcome };
+}
+
+/** What the human reads when the run ends well: what was done, the next step and the reviewer's own words. */
+export async function readNotice({ setup, decided, outcome }) {
+  const { approved, number, limit, nextHandoff } = decided.decision;
+  const text = await readFile(setup.taskFile, "utf8");
+  const title = text.match(/^# (.+)$/m)?.[1].trim() ?? "";
+  const reply = (await listReplies(setup.repliesFolder)).find(({ handoff }) => handoff === approved)?.text ?? "";
+  const action = sectionText(text, "Next Action") || "The task names no next step.";
+  const suggestion = outcome === "completed" ? sectionText(text, "Next Handoff") : "";
+  return [
+    outcome === "completed"
+      ? `Task ${setup.task} is completed: ${title}. ${sectionText(text, "Objective")}`
+      : `Task ${setup.task} is approved and has work left, which you start (${nextHandoff}): ${title}.`,
+    `Next step: ${action}`,
+    suggestion.split("\n").some(isSuggestion) ? suggestion : "",
+    `The reviewer, in the approval of ${approved} (review ${number} of ${limit}): ${reply.split(/^SPARTAN-HANDOFF:/m)[0].trim() || "its reply is not stored here; its entry is in the task."}`,
+  ]
+    .filter(Boolean)
+    .join("\n\n");
+}
+
+// What an agent's run in T3 Code answered, or null.
+const replyOf = ({ status, result }) => (status === "completed" && result?.outcome === "done" && typeof result.reply === "string" ? result.reply : null);
+
+// The thread of the first try of an agent's step. T3 Code 0.1.18 names it after the run, the step and
+// the number of the try.
+const firstThread = (run, step) => `workflow:${createHash("sha256").update(`${run}/${step}/0`).digest("hex")}`;
+
+/**
+ * Whether every agent of the runs in `children` has ended, with its processes. A run that is known and
+ * is not there, or that does not show its agent's step, proves nothing. Also the thread and the `reply`
+ * of the one agent that `seen` is of. `byHand` tells that T3 Code will never show what is missing of an
+ * implementer, so that no new run can confirm its end either.
+ */
+export async function confirmEnd({ setup, since, agent, children, seen, folder }, host) {
+  const server = host.serverId();
+  let known = {};
+  try {
+    const agents = [];
+    if (seen.child && !children.some(({ id }) => id === seen.child)) return { server, reason: "T3 Code does not show the run of the agent any more, so nothing proves that it ended." };
+    for (const { id, key } of children) {
+      const { run, steps: all } = await host.showRun(setup.command, id);
+      const steps = all.filter(({ kind }) => kind === "agent");
+      agents.push({ id, run, steps, byHand: key.includes(" implementer ") });
+      if (key === seen.key) known = { reply: replyOf(run), threadId: steps[0]?.threadId ?? seen.threadId };
+    }
+    for (const { id, run, steps, byHand } of agents) {
+      if (!ENDED.includes(run.status)) return { server, ...known, reason: "T3 Code is still ending the agent's run." };
+      if (steps.length === 0) return { server, ...known, byHand, reason: "T3 Code does not show the step of the agent, so nothing proves that it ended." };
+      for (const { name, threadId, attempts } of steps) {
+        // With more than two tries, none, or a count that is not known, some thread would not be looked at.
+        if (![1, 2].includes(attempts)) return { server, ...known, byHand, reason: "T3 Code does not show how many tries the agent had, or shows none or more than two, so nothing proves that all of them ended." };
+        const last = threadId ?? (id === seen.child ? seen.threadId : null);
+        // T3 Code shows only the thread of the last try.
+        const threads = attempts === 2 ? [last, firstThread(id, name)] : [last];
+        if (attempts === 2 && (!last || last === threads[1])) return { server, ...known, byHand, reason: "The agent had two tries, and T3 Code does not show the thread of the second one, so nothing proves that it ended." };
+        for (const thread of threads) {
+          const reason = await host.findSurvivor({ host: agent, threadId: thread, recorded: seen.processes, since, folders: [folder] });
+          if (reason) return { server, ...known, reason };
+        }
+      }
+    }
+    return { server, ...known, ended: true };
+  } catch (error) {
+    return { server, ...known, reason: `The end could not be checked: ${error?.message ?? error}` };
+  }
+}
