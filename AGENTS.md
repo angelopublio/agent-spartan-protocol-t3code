@@ -47,3 +47,9 @@ In a task's `## Review`, each review and each arbitration of a plan is one headi
 `n` starts at 1 in each phase and has no gaps, and the section has no other `###` heading. Compaction may shorten the text below a heading, but never removes, merges or rewords the heading. The [README](README.md#review-entries) has the details and the form of a limit record.
 
 When the implementation review workflow started your round, it writes these entries itself. Edit the task file only if the round's prompt says so.
+
+## Tests
+
+- Run `npm run test:unit` while editing for fast feedback on in-memory behavior (`test/unit/*.test.mjs`).
+- For changes touching Git, files, processes, or workflow I/O, also run the affected integration test files under `test/*.test.mjs` (or `npm run test:integration`).
+- Run `npm test` before handing back each implementation or correction round. It executes the disjoint union of unit and integration tests once.

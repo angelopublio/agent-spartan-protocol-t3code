@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { checkRoute } from "../src/route-check.mjs";
+import { checkRoute } from "../../src/route-check.mjs";
 
 const HEADER = ["Binding", "Host", "Account profile", "Model", "Effort"];
 

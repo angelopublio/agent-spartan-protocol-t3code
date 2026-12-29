@@ -4,11 +4,11 @@
 import assert from "node:assert/strict";
 import test, { describe } from "node:test";
 
-import { checkClosed, decide, readProject } from "../src/rules.mjs";
-import { hashOf } from "../src/task-store.mjs";
-import { recordReview } from "../src/task-text.mjs";
-import { complete, setFields } from "./support/agents.mjs";
-import { addDecision, agentsFile, envelope, replyText, TASK_PATH, taskText } from "./support/project.mjs";
+import { checkClosed, decide, readProject } from "../../src/rules.mjs";
+import { hashOf } from "../../src/task-store.mjs";
+import { recordReview } from "../../src/task-text.mjs";
+import { complete, setFields } from "../support/agents.mjs";
+import { addDecision, agentsFile, envelope, replyText, TASK_PATH, taskText } from "../support/project.mjs";
 
 const project = readProject(agentsFile());
 const CODE = { head: "main 1", refs: "1", index: "1", tracked: "1", untracked: "1" };

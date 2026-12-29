@@ -7,6 +7,7 @@ import path from "node:path";
 import { promisify } from "node:util";
 
 import { createProfileRecord, profileDigest } from "../../src/account-profiles.mjs";
+import { ensureDirectGit } from "./git-path.mjs";
 
 const run = promisify(execFile);
 const TASK_FILE = "0002-last-items.md";
@@ -19,6 +20,7 @@ export const limitChange = (from, to, review, counted = Math.max(0, review - 2))
   `- Implementation review limit change: ${from} to ${to}, from review ${review} (source: human override, operator: owner, reason: test, reviews counted: ${counted}, policy: review-v1)`;
 
 export const git = async (folder, ...args) => {
+  await ensureDirectGit();
   const identity = ["-c", "user.name=test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false"];
   return (await run("git", ["-C", folder, ...identity, ...args])).stdout.trim();
 };
@@ -146,6 +148,7 @@ export const CORRECTED = `export const lastItems = (list, count) => (count === 0
 
 let template = null;
 async function makeTemplate() {
+  await ensureDirectGit();
   const folder = await mkdtemp(path.join(await realpath(os.tmpdir()), "spartan-template-"));
   const repository = path.join(folder, "code");
   await mkdir(path.join(repository, "src"), { recursive: true });

@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { look } from "../src/work.mjs";
+import { look } from "../../src/work.mjs";
 
 const LABEL = "HX-004 implementer 1 of 3";
 const ROUTE = { host: "Claude Code", model: "claude-opus-5" };

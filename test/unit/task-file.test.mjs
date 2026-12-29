@@ -3,8 +3,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { countReviews, parseTask } from "../src/task-file.mjs";
-import { FREEZE, limitChange, taskText } from "./support/project.mjs";
+import { countReviews, parseTask } from "../../src/task-file.mjs";
+import { FREEZE, limitChange, taskText } from "../support/project.mjs";
 
 const entries = [
   "### Implementation review 1 of 3, HX-004: CHANGES_REQUESTED",
@@ -62,8 +62,8 @@ test("an entry that is lost, repeated, renumbered or unreadable is a problem", (
 });
 
 test("a lost last entry shows while its handoff is the accepted one", async () => {
-  const { decide, readProject } = await import("../src/rules.mjs");
-  const { agentsFile, TASK_PATH } = await import("./support/project.mjs");
+  const { decide, readProject } = await import("../../src/rules.mjs");
+  const { agentsFile, TASK_PATH } = await import("../support/project.mjs");
   const text = taskText({ accepted: "HX-006", next: "none", entries: entries.slice(0, 2), limits: [FREEZE] });
   const project = readProject(agentsFile());
   const decision = decide({ text, taskPath: TASK_PATH, replies: [], project, confirmedLimit: null, startLimits: null });

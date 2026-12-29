@@ -5,13 +5,13 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 
-import { readSummary } from "../src/replies.mjs";
-import { checkClosed, decide, readProject } from "../src/rules.mjs";
-import { isOnlyLaterLimitChange, parseTask, sectionText } from "../src/task-file.mjs";
-import { hashOf } from "../src/task-store.mjs";
-import { blockCorrection, issueReview, recordReview, resumeCorrection, stopCorrection } from "../src/task-text.mjs";
-import { complete, setFields, summaryText } from "./support/agents.mjs";
-import { addDecision, agentsFile, envelope, FREEZE, limitChange, replyText, TASK_PATH, taskText } from "./support/project.mjs";
+import { readSummary } from "../../src/replies.mjs";
+import { checkClosed, decide, readProject } from "../../src/rules.mjs";
+import { isOnlyLaterLimitChange, parseTask, sectionText } from "../../src/task-file.mjs";
+import { hashOf } from "../../src/task-store.mjs";
+import { blockCorrection, issueReview, recordReview, resumeCorrection, stopCorrection } from "../../src/task-text.mjs";
+import { complete, setFields, summaryText } from "../support/agents.mjs";
+import { addDecision, agentsFile, envelope, FREEZE, limitChange, replyText, TASK_PATH, taskText } from "../support/project.mjs";
 
 const project = readProject(agentsFile());
 const CODE = { head: "main 1", refs: "1", index: "1", tracked: "1", untracked: "1" };
