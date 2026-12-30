@@ -11,6 +11,7 @@ This repository connects the [Agent Spartan Protocol](https://github.com/angelop
 
 - Keep machine paths, account details, credentials, and task content out of this repository. It is public.
 - Commit, push, open a pull request, or merge only when the human asks for it.
+- Before each push, check that `README.md` matches the change: remove what no longer exists, and describe what is new.
 - Create and edit files with the host's file-editing tool, not with shell commands.
 - Read files with the host's file-reading tool when it has one, not with shell commands.
 
@@ -19,10 +20,10 @@ This repository connects the [Agent Spartan Protocol](https://github.com/angelop
 | Binding | Host | Account profile | Model | Effort |
 | --- | --- | --- | --- | --- |
 | planner | Claude Code | personal | claude-opus-5-6 | high |
-| reviewer.plan | Codex | personal | gpt-6.3-astra | medium |
-| arbiter.plan | Antigravity | personal | gemini-4-neon | high |
-| implementer | Claude Code | personal | claude-opus-5-6 | high |
-| reviewer.implementation | Codex | personal | gpt-6.3-astra | medium |
+| reviewer.plan | Antigravity | personal | gemini-4-neon | high |
+| arbiter.plan | Grok Build | personal | grok-4.7 | high |
+| implementer | Antigravity | personal | gemini-4-neon | high |
+| reviewer.implementation | Codex | personal | gpt-6.3-astra | high |
 | arbiter.implementation | Grok Build | personal | grok-4.7 | high |
 
 `personal` is an account profile alias resolved outside this repository. It is not an account or a credential.
@@ -31,7 +32,6 @@ The implementation review workflow never starts an arbiter. When the implementat
 
 ## Spartan tasks
 
-Storage: external
 Review cycles: 3
 
 Task files are written in English and live outside this repository, in the folder set by the local Git setting `spartan.opsRoot`. If it is not set, stop and ask the human.

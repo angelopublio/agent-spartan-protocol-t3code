@@ -48,7 +48,7 @@ An agent can miss such a text, or be misled by it. These protections do not depe
   - an `## Agent hosts` table with an `Account profile` column that binds `reviewer.implementation` to `Codex` and `implementer` to either `Claude Code` or `Antigravity`;
   - `Review cycles: <number>` under `## Spartan tasks`.
 - An account profiles registry at `~/.spartan-account-profiles/profiles.json` mapping each profile alias to opaque T3 Code provider instance IDs for the active hosts in `AGENTS.md` (`Codex` and `Claude Code`, or `Codex` and `Antigravity`).
-- The task files in a folder outside the code repository, the operations root, at `spartan/tasks/NNNN-<slug>.md`.
+- The task files in a folder outside the code repository, the operations root, at `spartan/tasks/NNNN-<slug>.md`. See [Where the tasks live](#where-the-tasks-live).
 - No Git submodule and no other repository inside the checkout, unless Git ignores it.
 
 ### Supported agent host pairings
@@ -105,6 +105,27 @@ The name is only an alias: it holds no account or credential. Anyone who can see
 - **One profile and host binding per task.** A run resolves the profile and required provider IDs once at entry inside the project queue and keeps that choice until it ends (existing checks on project files such as `AGENTS.md`, refs, limits and restart settings still apply during the run). On first workflow use — an eligible pending review with no existing workflow state or reply files for that task, including after a manual review — the workflow saves an immutable version 2 `.spartan-t3code/NNNN-account-profile.json` under the operations root with the relative task path, alias and `phases.implementation` binding `reviewer.implementation` and `implementer` individually as `{ host, instanceId }`. Existing version 1 records are read unchanged only for the original `Codex` and `Claude Code` roles (verifying path, alias and the ordered `[Codex, Claude Code]` digest) and are never rewritten or inferred for another pairing. Every new run or restart resumption resolves current inputs once and compares them with that record before dispatching an agent or writing to the task or round state. Moving the same alias between sources (`table`, `machine`) while keeping the alias, role hosts and required provider IDs unchanged is allowed between runs or on resumption and shows the new source. Unrelated edits to other profiles or unused hosts also pass.
 - **Run visibility.** The verified entry alias and source for a run are kept in `.spartan-t3code/NNNN-run.json` (keyed by run ID) so run titles, stops, completions and cancellations — including after a crash — report the selected profile and source, or `no profile selected` if cancelled before selection.
 
+### Where the tasks live
+
+The Spartan protocol keeps each task as a Markdown file in a folder named `spartan/tasks/`. With the protocol alone, that folder can be inside your code repository. This workflow needs it outside. That also keeps your tasks out of the repository, which matters when it is public.
+
+A good place is your second brain, or vault: the folder where you keep your notes. Create a folder there for each code repository. The `spartan/tasks/` folder goes inside it:
+
+```text
+/Users/your-username/your-second-brain/
+├── my-app/              the operations root of my-app
+│   └── spartan/tasks/
+│       └── 0001-first-task.md
+└── another-app/         the operations root of another-app
+    └── spartan/tasks/
+```
+
+Tell your agents where the tasks are. In the `AGENTS.md` of the code repository, under `## Spartan tasks`, add:
+
+```text
+Task files live outside this repository, in the folder set by the local Git setting `spartan.opsRoot`. If it is not set, stop and ask the human.
+```
+
 ### Installation
 
 1. Copy the code to T3 Code's workflow folder, from the top of this repository:
@@ -132,19 +153,9 @@ The name is only an alias: it holds no account or credential. Anyone who can see
 
    | Setting | Value |
    | --- | --- |
-   | `spartan.opsRoot` | The operations root, as an absolute path |
-   | `spartan.t3ReviewCopies` | The folder that holds `review-1`, as an absolute path |
+   | `spartan.opsRoot` | The folder that contains this project's `spartan/tasks/`, as an absolute path. Example on macOS: `/Users/your-username/your-second-brain/my-app`. See [Where the tasks live](#where-the-tasks-live) |
+   | `spartan.t3ReviewCopies` | The folder that contains `review-1`, where the workflow puts a disposable copy of the code for the reviewer, as an absolute path. Use a different folder for each project. Example: `/Users/your-username/review-copies/my-app` |
    | `spartan.t3Command` | Optional. The absolute path of the `t3` command, when the T3 Code server does not find it by name |
-
-   The older settings `spartan.t3Context`, `spartan.t3Codex`, `spartan.t3Claude` and `spartan.t3AccountProfile` are no longer read and cannot select an account.
-
-### Upgrading from Client context
-
-1. Pause new runs. Finish or retire active runs and pending recoveries under the older installation, preserving their task and state files. Never replay older step keys or infer earlier accounts from a new registry.
-2. Verify the existing provider instance IDs in T3 Code and create `~/.spartan-account-profiles/profiles.json` before removing older Git settings. Keep a private backup for rollback.
-3. Replace the entire copy under `~/.t3/workflows/spartan-t3code` and confirm `~/.t3/workflows/spartan-implementation-review.mjs` loads it.
-4. While runs remain paused, rename the `Client context` column in each project's `AGENTS.md` to `Account profile` (or leave every cell blank to use the machine default), and unset `spartan.t3Context`, `spartan.t3Codex`, `spartan.t3Claude` and `spartan.t3AccountProfile`.
-5. Verify the resolved alias, displayed source and provider mappings on a test task before resuming normal use. If anything fails, keep runs paused and restore the previous workflow copy, settings and tables together.
 
 ### Start a run
 
