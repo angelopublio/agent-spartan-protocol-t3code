@@ -8,6 +8,7 @@ import { promisify } from "node:util";
 
 const run = promisify(execFile);
 const OPTIONS = { env: { PATH: "/usr/bin:/bin:/usr/sbin:/sbin", LC_ALL: "C" }, maxBuffer: 256 * 1024 * 1024, timeout: 20_000 };
+const optionsFor = (timeout) => (timeout === undefined ? OPTIONS : { ...OPTIONS, timeout: Math.max(1, Math.min(OPTIONS.timeout, Math.ceil(timeout))) });
 const THREAD = "T3CODE_THREAD_ID";
 const CODEX_SERVER = /codex\S*\s(?:.*\s)?app-server\b/;
 
@@ -15,8 +16,8 @@ const CODEX_SERVER = /codex\S*\s(?:.*\s)?app-server\b/;
 export const system = {
   supported: process.platform === "darwin",
 
-  async list() {
-    const { stdout } = await run("ps", ["-axww", "-o", "pid=,ppid=,pgid=,lstart=,command="], OPTIONS);
+  async list(timeout) {
+    const { stdout } = await run("ps", ["-axww", "-o", "pid=,ppid=,pgid=,lstart=,command="], optionsFor(timeout));
     return stdout.split("\n").flatMap((line) => {
       const [, pid, ppid, pgid, start, command] = line.match(/^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\S+\s+\S+\s+\d+\s+[\d:]+\s+\d+)\s+(.*)$/) ?? [];
       return pid ? [{ pid: Number(pid), ppid: Number(ppid), pgid: Number(pgid), start: Date.parse(start), command }] : [];
@@ -24,17 +25,17 @@ export const system = {
   },
 
   // The environment of other processes may hold secrets: only the numbers leave this function.
-  async withThread(threadId) {
-    const { stdout } = await run("ps", ["-axEww", "-o", "pid=,command="], OPTIONS);
+  async withThread(threadId, timeout) {
+    const { stdout } = await run("ps", ["-axEww", "-o", "pid=,command="], optionsFor(timeout));
     const mark = `${THREAD}=${threadId}`;
     return stdout.split("\n").filter((line) => line.split(/\s+/).includes(mark)).map((line) => Number.parseInt(line, 10));
   },
 
   /** The working folder of each process, as a map. One that has ended meanwhile is left out. */
-  async foldersOf(pids) {
+  async foldersOf(pids, timeout) {
     if (pids.length === 0) return new Map();
     // lsof fails when any of the processes is gone, and still prints the others.
-    const { stdout } = await run("lsof", ["-a", "-d", "cwd", "-Fpn", "-p", pids.join(",")], OPTIONS).catch((error) => {
+    const { stdout } = await run("lsof", ["-a", "-d", "cwd", "-Fpn", "-p", pids.join(",")], optionsFor(timeout)).catch((error) => {
       if (typeof error.stdout === "string" && error.code === 1) return error;
       throw error;
     });
@@ -77,13 +78,20 @@ export async function agentProcesses({ host, threadId, serverPid }, processes = 
  * `agentProcesses` saw while it worked, `since` is when its stage started, and `folders` are the
  * ones it worked in.
  */
-export async function findSurvivor({ host, threadId, recorded, since, folders }, processes = system) {
+export async function findSurvivor({ host, threadId, recorded, since, folders, deadline = null, now = Date.now }, processes = system) {
   if (!processes.supported) return "The end of an agent can only be confirmed on macOS.";
   if (!threadId) return "The agent's thread is not known.";
   if (host === "Codex" && !recorded.some(({ server }) => server)) return "Codex's process was not seen before T3 Code went down.";
+  const EXPIRED = "The one-minute wait for the agent to end expired.";
+  const left = () => (deadline === null ? undefined : Math.max(0, deadline - now()));
+  const arg = (ms) => (ms === undefined ? [] : [ms]);
 
-  const list = await processes.list();
-  if ((await processes.withThread(threadId)).length > 0) return "A process of the agent's thread is still running.";
+  const tList = left();
+  if (tList === 0) return EXPIRED;
+  const list = await processes.list(...arg(tList));
+  const tThread = left();
+  if (tThread === 0) return EXPIRED;
+  if ((await processes.withThread(threadId, ...arg(tThread))).length > 0) return "A process of the agent's thread is still running.";
   const pids = new Set(recorded.map(({ pid }) => pid));
   if (list.some((live) => recorded.some(({ pid, start }) => pid === live.pid && start === live.start))) {
     return "A process of the agent is still running.";
@@ -95,7 +103,10 @@ export async function findSurvivor({ host, threadId, recorded, since, folders },
   // gives whole seconds.
   const orphans = list.filter(({ ppid, start }) => ppid === 1 && start >= since - 1000).map(({ pid }) => pid);
   const homes = await Promise.all(folders.map((folder) => realpath(folder).catch(() => folder)));
-  const places = await processes.foldersOf(orphans);
-  const left = [...places.values()].some((place) => homes.some((home) => place === home || place.startsWith(`${home}/`)));
-  return left ? "A command started during the stage is still running in its folder." : null;
+  const tFolders = left();
+  if (tFolders === 0) return EXPIRED;
+  const places = await processes.foldersOf(orphans, ...arg(tFolders));
+  const leftRunning = [...places.values()].some((place) => homes.some((home) => place === home || place.startsWith(`${home}/`)));
+  if (leftRunning) return "A command started during the stage is still running in its folder.";
+  return left() === 0 ? EXPIRED : null;
 }

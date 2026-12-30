@@ -12,7 +12,7 @@ const NEXT_STEPS = {
   settings: "Correct the setting or the input named above and start a new run.",
   route: "Correct the `## Agent hosts` table and start a new run.",
   "account-profile": "Correct the account profiles registry (~/.spartan-account-profiles/profiles.json) or the selected profile name, and start a new run.",
-  "account-profile-changed": `Restore the original account profile and required provider mappings for this task before starting a new run, or reconcile and ${FINISH} ${SEE}`,
+  "account-profile-changed": `Restore the original account profile, host bindings and required provider mappings for this task before starting a new run, or reconcile and ${FINISH} ${SEE}`,
   task: `Check the task's \`status\` and \`task_type\`. Only an active implementation task is conducted. If the task is blocked, decide, ${FINISH} ${SEE}`,
   entries: "Correct or restore the headings of `## Review`, the limit records or the frontmatter by hand, then start a new run.",
   handoff: "Correct the handoff in the task file, so that its copies agree with the frontmatter and the table, then start a new run.",

@@ -37,30 +37,6 @@ export async function gitSetting(folder, name) {
   }
 }
 
-/**
- * Reads an optional local Git setting without collapsing blank, duplicate or unreadable values into
- * absence. Git's other scopes do not count.
- */
-export async function readLocalSetting(folder, name) {
-  let stdout;
-  try {
-    stdout = await git(folder, "config", "--local", "--get-all", "-z", name);
-  } catch (error) {
-    if (error.code === 1) return { status: "absent" };
-    return { status: "unreadable", reason: `The local Git setting \`${name}\` cannot be read.` };
-  }
-  const values = stdout.endsWith("\0") ? stdout.slice(0, -1).split("\0") : stdout === "" ? [] : stdout.split("\0");
-  if (values.length === 0) return { status: "absent" };
-  if (values.length > 1) {
-    return { status: "ambiguous", reason: `The local Git setting \`${name}\` is set ${values.length} times; expected at most one value.` };
-  }
-  const value = values[0].trim();
-  if (value === "") {
-    return { status: "blank", reason: `The local Git setting \`${name}\` is set, but its value is blank.` };
-  }
-  return { status: "set", value };
-}
-
 const digest = (value) => createHash("sha256").update(value).digest("hex");
 const records = (output) => output.split("\0").filter(Boolean);
 

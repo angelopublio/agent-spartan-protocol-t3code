@@ -1,11 +1,11 @@
 // What the agents are told, and the names T3 Code shows.
 
 import { formatSource } from "./account-profiles.mjs";
+import { hostDescriptor, resolveVendor } from "./hosts.mjs";
 import { parseTask } from "./task-file.mjs";
-import { attribution, envelope, VENDORS } from "./task-text.mjs";
+import { attribution, envelope } from "./task-text.mjs";
 
-const KINDS = { Codex: "codex", "Claude Code": "claude" };
-const NOT_IN_TITLE = new Set(["claude", "gpt", "low", "medium", "high", "xhigh", "max", "fast", "thinking"]);
+const NOT_IN_TITLE = new Set(["claude", "gemini", "gpt", "low", "medium", "high", "xhigh", "max", "fast", "thinking"]);
 
 /** The model without vendor words, versions and efforts. One that would lose every part stays whole. */
 export function shortModel(kind, model) {
@@ -14,7 +14,7 @@ export function shortModel(kind, model) {
 }
 
 export function threadTitle(route) {
-  const kind = KINDS[route.host];
+  const { kind } = hostDescriptor(route.host);
   return `${route.binding} (${kind} ${shortModel(kind, route.model)})`;
 }
 
@@ -58,7 +58,7 @@ About this session:
 End your last message with these three lines, exactly in this form and only once in the whole message, with one verdict of APPROVED, CHANGES_REQUESTED or BLOCKED:
 
 SPARTAN-HANDOFF: ${handoff}
-SPARTAN-EXECUTION: ${route.host}, ${route.model}, ${route.effort}, ${VENDORS[route.host]}
+SPARTAN-EXECUTION: ${route.host}, ${route.model}, ${route.effort}, ${route.vendor ?? resolveVendor(route.host, route.model)}
 SPARTAN-VERDICT: <verdict>`;
 }
 
@@ -120,7 +120,6 @@ export function closingBrief({ decision, project, text, taskNumber, taskFile, ta
     role: "implementer",
     handoff: nextHandoff,
     permission: "writable",
-    invocation: "/spartan",
     prompt: `Open \`${taskPath}\` (handoff ${nextHandoff}).
 
 Act as implementer. <One bounded action and its success condition.>

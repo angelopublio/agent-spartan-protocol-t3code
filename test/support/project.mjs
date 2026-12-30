@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 
-import { createProfileRecord, profileDigest } from "../../src/account-profiles.mjs";
+import { createProfileRecord } from "../../src/account-profiles.mjs";
 import { ensureDirectGit } from "./git-path.mjs";
 
 const run = promisify(execFile);
@@ -164,7 +164,7 @@ async function makeTemplate() {
 }
 
 /** Makes the project. `t` removes it when the test ends. */
-export async function makeProject(t, { task = {}, worktree = false, agents = null, accountProfile = null } = {}) {
+export async function makeProject(t, { task = {}, worktree = false, agents = null } = {}) {
   template ??= makeTemplate();
   const folder = await mkdtemp(path.join(await realpath(os.tmpdir()), "spartan-test-"));
   t.after(() => rm(folder, { recursive: true, force: true }));
@@ -194,7 +194,7 @@ export async function makeProject(t, { task = {}, worktree = false, agents = nul
   const copies = path.join(folder, "copies");
   const copy = path.join(copies, "review-1");
   await mkdir(copy, { recursive: true });
-  const settings = { opsRoot, t3ReviewCopies: copies, ...(accountProfile !== null ? { t3AccountProfile: accountProfile } : {}) };
+  const settings = { opsRoot, t3ReviewCopies: copies };
   // Written at once, which is much faster than one Git command for each.
   const lines = Object.entries(settings).map(([name, value]) => `\t${name} = ${value}\n`);
   await appendFile(path.join(folder, "code/.git/config"), `[spartan]\n${lines.join("")}`);
@@ -226,7 +226,11 @@ export async function makeProject(t, { task = {}, worktree = false, agents = nul
       if (options.withProfile !== false) {
         const alias = options.profileAlias ?? "example";
         const instances = options.profileInstances ?? DEFAULT_INSTANCES;
-        await createProfileRecord(profileFile, { taskPath: TASK_PATH, alias, digest: profileDigest(instances) }).catch(() => {});
+        const bindings = options.profileBindings ?? {
+          "reviewer.implementation": { host: "Codex", instanceId: instances.Codex },
+          implementer: { host: "Claude Code", instanceId: instances["Claude Code"] },
+        };
+        await createProfileRecord(profileFile, { taskPath: TASK_PATH, alias, bindings }).catch(() => {});
       }
     },
   };

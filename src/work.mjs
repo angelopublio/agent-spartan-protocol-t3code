@@ -2,19 +2,21 @@
 // `{ stop }` ends the run, and `{ interrupted }` means that T3 Code went down during the stage.
 
 import { createHash } from "node:crypto";
-import { readFile } from "node:fs/promises";
+import { lstat, readFile } from "node:fs/promises";
 import path from "node:path";
 
 import {
+  boundImplementerFromRecord,
   createProfileRecord,
-  describeSource,
   formatProfileNote,
   readProfileRecord,
   readRunProfile,
   resolveProfile,
   saveRunProfile,
+  verifyProfileRecord,
 } from "./account-profiles.mjs";
-import { changedInCopy, changedParts, findCopyProblem, findNestedRepository, git, gitSetting, PROJECT, readLocalSetting, readOriginal, readRefState, realFolder } from "./checkout.mjs";
+import { changedInCopy, changedParts, findCopyProblem, findNestedRepository, git, gitSetting, PROJECT, readOriginal, readRefState, realFolder } from "./checkout.mjs";
+import { hostDescriptor } from "./hosts.mjs";
 import { checkReply, keepRefusedReply, listReplies, namesIn, readSummary, storeReply } from "./replies.mjs";
 import { checkClosed, decide, ENDS, findGap, findMissing, findUnconfirmedLimit, foreignState, isSaved, LEFT, limitRecords, readProject, tellsRound } from "./rules.mjs";
 import { stop } from "./stops.mjs";
@@ -101,10 +103,10 @@ export async function prepare({ repository: given, task }, host) {
 const holdProfileStop = (stopped) => ({ stop: { ...stopped.stop, held: true } });
 
 /**
- * Resolves `AGENTS.md`, optional local `spartan.t3AccountProfile`, the machine registry and the
- * task's immutable profile record once at run entry (and once on restart resumption).
+ * Resolves `AGENTS.md`, the machine registry and the task's immutable profile record once at run
+ * entry (and once on restart resumption).
  */
-export async function selectProfile({ setup, run, requireRecord = false }, host) {
+export async function selectProfile({ setup, run, requireRecord = false, previous = null }, host) {
   const server = host.serverId();
   let agentsText;
   try {
@@ -115,53 +117,56 @@ export async function selectProfile({ setup, run, requireRecord = false }, host)
   const project = readProject(agentsText);
   if (project.stop) return holdProfileStop(project);
 
-  const projectSetting =
-    project.accountProfile === null ? await readLocalSetting(setup.repository, "spartan.t3AccountProfile") : { status: "absent" };
-  if (project.accountProfile === null && projectSetting.status !== "set" && projectSetting.status !== "absent") {
-    return holdProfileStop(stop("settings", projectSetting.reason));
-  }
-  const resolved = resolveProfile({ tableProfile: project.accountProfile, projectSetting, registryResult: await host.accountProfiles() });
+  const routes = [project.reviewer, project.implementer];
+  const resolved = resolveProfile({ tableProfile: project.accountProfile, registryResult: await host.accountProfiles(), routes });
   if (!resolved.ok) return holdProfileStop(stop(resolved.code, resolved.reason));
 
   const stored = await readProfileRecord(setup.profileFile);
   if (stored.status === "invalid") return holdProfileStop(stop("account-profile-changed", stored.reason));
   if (stored.status === "missing") {
-    const [statePlace, replyFiles] = await Promise.all([placeOfState(setup.stateFile), namesIn(setup.repliesFolder)]);
-    if (requireRecord || statePlace === "own" || replyFiles.length > 0) {
+    const [statePlace, replyFiles, hasRunProfile] = await Promise.all([
+      placeOfState(setup.stateFile),
+      namesIn(setup.repliesFolder),
+      lstat(setup.runProfileFile).then(() => true, (error) => error.code !== "ENOENT"),
+    ]);
+    if (requireRecord || statePlace === "own" || replyFiles.length > 0 || hasRunProfile) {
       return holdProfileStop(
         stop(
           "account-profile-changed",
           requireRecord
             ? "The task's account profile record is missing."
-            : "The task's account profile record is missing, while workflow state or replies already exist for this task.",
+            : statePlace === "own" || replyFiles.length > 0
+              ? "The task's account profile record is missing, while workflow state or replies already exist for this task."
+              : "The task's account profile record is missing, while run metadata already exists for this task.",
         ),
       );
     }
-    return { project, profile: resolved.profile, instances: resolved.instances, recordExists: false, server };
+    if (previous) {
+      const verified = verifyProfileRecord(
+        { version: 2, taskPath: setup.taskPath, alias: previous.profile.alias, phases: { implementation: previous.bindings } },
+        { taskPath: setup.taskPath, alias: resolved.profile.alias, source: resolved.profile.source, bindings: resolved.bindings },
+      );
+      if (!verified.ok) return holdProfileStop(stop("account-profile-changed", verified.reason));
+    }
+    return { project, profile: resolved.profile, instances: resolved.instances, bindings: resolved.bindings, recordExists: false, server };
   }
 
-  const { record } = stored;
-  if (record.taskPath !== setup.taskPath) {
-    return holdProfileStop(
-      stop("account-profile-changed", `The task's account profile record belongs to "${record.taskPath}", not "${setup.taskPath}".`),
-    );
-  }
-  if (record.alias !== resolved.profile.alias) {
-    return holdProfileStop(
-      stop(
-        "account-profile-changed",
-        `This task is bound to account profile "${record.alias}", not "${resolved.profile.alias}" (from ${describeSource(resolved.profile.source)}).`,
-      ),
-    );
-  }
-  if (record.digest !== resolved.profile.digest) {
-    return holdProfileStop(
-      stop("account-profile-changed", `The required provider mappings for account profile "${record.alias}" changed since this task started.`),
-    );
-  }
+  const verified = verifyProfileRecord(stored.record, {
+    taskPath: setup.taskPath,
+    alias: resolved.profile.alias,
+    source: resolved.profile.source,
+    bindings: resolved.bindings,
+  });
+  if (!verified.ok) return holdProfileStop(stop("account-profile-changed", verified.reason));
 
   await saveRunProfile(setup.runProfileFile, { runId: run, alias: resolved.profile.alias, source: resolved.profile.source });
-  return { project, profile: resolved.profile, instances: resolved.instances, recordExists: true, server };
+  return { project, profile: resolved.profile, instances: resolved.instances, bindings: resolved.bindings, recordExists: true, server };
+}
+
+/** Reads the bound implementer host and (when available) instanceId from the task's profile record. */
+export async function readBoundImplementer(setup) {
+  const stored = await readProfileRecord(setup.profileFile);
+  return stored.status === "valid" ? boundImplementerFromRecord(stored.record) : { host: null, instanceId: null };
 }
 
 /** Reads durable run profile details for `runId` even when full preparation cannot run. */
@@ -206,7 +211,7 @@ export async function decideNext({ setup, run, confirmedLimit, startLimits, sele
     const created = await createProfileRecord(setup.profileFile, {
       taskPath: setup.taskPath,
       alias: selection.profile.alias,
-      digest: selection.profile.digest,
+      bindings: selection.bindings,
     });
     if (!created) {
       return {
@@ -354,6 +359,8 @@ export async function takeOver({ setup, decided, run }, host) {
   const request = action === "close" ? { action, handoff: approved, code: now } : { action, handoff };
   const missing = findMissing(state, { ...request, text: now.task });
   if (missing) return stop("resume", `The round of ${handoff} cannot go on. ${missing}`, { handoff });
+  const refused = settleRefusedFor(state, { runs: [state.run], handoff: request.handoff });
+  if (refused) return { stop: { ...stop("crash-unconfirmed", `The end of the earlier agent cannot be confirmed. ${refused}`, { handoff }).stop, byHand: true } };
   const refs = tellRefChange(state.project, now);
   if (refs) return stop("refs-changed", refs, { handoff });
   await host.replaceFile(setup.stateFile, JSON.stringify({ ...state, run, partial }));
@@ -665,51 +672,205 @@ const replyOf = ({ status, result }) => (status === "completed" && result?.outco
 // the number of the try.
 const firstThread = (run, step) => `workflow:${createHash("sha256").update(`${run}/${step}/0`).digest("hex")}`;
 
+// Classifies `t3 thread settle` errors from T3 Code 0.1.18 (`orchestrationV2.dispatch.threadMutation`):
+// transient turn-ending refusal ("ending"), explicit background-work or unclassified refusal ("unconfirmed"),
+// or known ordinary refusal / command failure ("ordinary", where `findSurvivor` still decides).
+function classifySettleError(error) {
+  const text = `${error?.message ?? error ?? ""}\n${error?.stderr ?? ""}`;
+  if (/\bis still running\.\s*Stop it before settling\b/i.test(text)) return "ending";
+  if (/\bbackground\b/i.test(text)) return "unconfirmed";
+  if (/\b(is waiting on an approval or question|has a queued message|is archived|is deleted|received another run before settlement)\b/i.test(text)) {
+    return "ordinary";
+  }
+  const hasThreadRefusal = /\b(Thread\s+\S+\s+(?:is|has)|before settling|settling would)\b/i.test(text);
+  if (
+    !hasThreadRefusal &&
+    (error?.killed === true ||
+      ["ENOENT", "ETIMEDOUT", "ECONNREFUSED"].includes(error?.code) ||
+      error?.name === "SyntaxError" ||
+      /\b(exited with code|timed out|ENOENT|ECONNREFUSED|unreachable|not running|JSON)\b/i.test(text))
+  ) {
+    return "ordinary";
+  }
+  return "unconfirmed";
+}
+const THREAD_ENDED = ["idle", "interrupted", "completed", "failed", "cancelled", "error"];
+const hasEndedTurn = (shown) => Boolean(shown?.thread && THREAD_ENDED.includes(shown.thread.status) && !shown.thread.activeRunId);
+
+function settleRefusedFor(state, { runs = null, handoff = null } = {}) {
+  const mark = state?.settleRefused;
+  if (!mark || typeof mark !== "object" || typeof mark.reason !== "string" || !mark.reason) return null;
+  if (mark.run !== state.run || mark.handoff !== state.handoff) return null;
+  if (runs && !runs.includes(mark.run)) return null;
+  if (handoff && mark.handoff !== handoff) return null;
+  return mark.reason;
+}
+
+async function readSettleRefused(setup, filter) {
+  if (!setup?.stateFile || (await placeOfState(setup.stateFile)) !== "own") return null;
+  const kept = await readState(setup.stateFile);
+  return kept && !findGap(kept, kept.handoff) ? settleRefusedFor(kept, filter) : null;
+}
+
+async function markSettleRefused(setup, { run = null, handoff = null, reason }, host) {
+  if (!setup?.stateFile || !host?.replaceFile || !reason) return;
+  if ((await placeOfState(setup.stateFile)) !== "own") return;
+  const kept = await readState(setup.stateFile);
+  if (!kept || findGap(kept, kept.handoff)) return;
+  if ((run && kept.run !== run) || (handoff && kept.handoff !== handoff)) return;
+  if (kept.settleRefused?.run === kept.run && kept.settleRefused?.handoff === kept.handoff && kept.settleRefused?.reason === reason) return;
+  await host.replaceFile(setup.stateFile, JSON.stringify({ ...kept, settleRefused: { run: kept.run, handoff: kept.handoff, reason } }));
+}
+
 /**
  * Whether every agent of the runs in `children` has ended, with its processes. A run that is known and
  * is not there, or that does not show its agent's step, proves nothing. Also the thread and the `reply`
  * of the one agent that `seen` is of. `byHand` tells that T3 Code will never show what is missing of an
- * implementer, so that no new run can confirm its end either.
+ * implementer, so that no new run can confirm its end either. When `settleServer` matches the live
+ * server and the host enables `settleOnStop`, each surviving thread of `settleKey` (the interrupted
+ * stage) is reserved before calling `settleThread` once after positive evidence that its turn ended,
+ * bounded by `deadline`, and termination is still confirmed only by `findSurvivor` (except after an
+ * explicit background-work or unclassified refusal).
  */
-export async function confirmEnd({ setup, since, agent, instance = null, children, seen, folder }, host) {
+export async function confirmEnd(
+  {
+    setup,
+    since,
+    agent,
+    instance = null,
+    model = null,
+    children,
+    seen,
+    processesByKey = null,
+    folder,
+    runs = null,
+    stateHandoff = null,
+    settleServer = null,
+    settleKey = null,
+    deadline = null,
+    settled = [],
+    unconfirmedReason = null,
+    liveState = null,
+  },
+  host,
+) {
   const server = host.serverId();
+  const canSettle = Boolean(settleServer && settleServer === server && hostDescriptor(agent)?.settleOnStop);
+  const tried = new Set([...settled, ...(liveState?.settled ?? [])]);
+  let blockedReason = unconfirmedReason ?? liveState?.unconfirmedReason ?? null;
   let known = {};
+  const result = (fields) => ({
+    server,
+    ...known,
+    ...(canSettle || tried.size > 0 ? { settled: [...tried] } : {}),
+    ...(blockedReason ? { unconfirmedReason: blockedReason } : {}),
+    ...fields,
+  });
+  const recordedFor = (key) => (processesByKey && Object.hasOwn(processesByKey, key) ? processesByKey[key] : key === seen.key ? seen.processes : []);
+  const callOptions = () => {
+    if (deadline === null) return { expired: false, args: [] };
+    const left = deadline - host.now();
+    return left > 0 ? { expired: false, args: [{ timeout: left }] } : { expired: true, args: [] };
+  };
+  const checkSurvivor = (threadId, recorded) =>
+    host.findSurvivor({ host: agent, threadId, recorded, since, folders: [folder], ...(deadline === null ? {} : { deadline, now: host.now }) });
+  const EXPIRED = "The one-minute wait for the agent to end expired.";
   try {
     const agents = [];
-    if (seen.child && !children.some(({ id }) => id === seen.child)) return { server, reason: "T3 Code does not show the run of the agent any more, so nothing proves that it ended." };
+    if (seen.child && !children.some(({ id }) => id === seen.child)) return result({ reason: "T3 Code does not show the run of the agent any more, so nothing proves that it ended." });
     for (const { id, key } of children) {
-      const { run, steps: all } = await host.showRun(setup.command, id);
+      const budget = callOptions();
+      if (budget.expired) return result({ reason: EXPIRED });
+      const { run, steps: all } = await host.showRun(setup.command, id, ...budget.args);
       const steps = all.filter(({ kind }) => kind === "agent");
-      agents.push({ id, run, steps, byHand: key.includes(" implementer ") });
+      agents.push({ id, key, run, steps, byHand: key.includes(" implementer ") });
       if (key === seen.key) {
         const replyingThread = steps.length === 1 ? steps[0].threadId : null;
         const rawReply = replyOf(run);
         let reply = null;
-        if (rawReply !== null && instance && replyingThread) {
-          const shown = await host.showThread(setup.command, replyingThread).catch(() => null);
-          if (shown?.thread?.providerInstanceId === instance) reply = rawReply;
+        if (rawReply !== null && instance && model && replyingThread) {
+          const replyBudget = callOptions();
+          if (replyBudget.expired) return result({ reason: EXPIRED });
+          const shown = await host.showThread(setup.command, replyingThread, ...replyBudget.args).catch(() => null);
+          if (shown?.thread?.providerInstanceId === instance && shown?.thread?.model === model) reply = rawReply;
         }
         known = { reply, threadId: replyingThread ?? seen.threadId };
       }
     }
-    for (const { id, run, steps, byHand } of agents) {
-      if (!ENDED.includes(run.status)) return { server, ...known, reason: "T3 Code is still ending the agent's run." };
-      if (steps.length === 0) return { server, ...known, byHand, reason: "T3 Code does not show the step of the agent, so nothing proves that it ended." };
+    blockedReason ??= await readSettleRefused(setup, { runs, handoff: stateHandoff });
+    if (blockedReason) return result({ byHand: true, reason: blockedReason });
+    const checks = [];
+    for (const { id, key, run, steps, byHand } of agents) {
+      if (!ENDED.includes(run.status)) return result({ reason: "T3 Code is still ending the agent's run." });
+      if (steps.length === 0) return result({ byHand, reason: "T3 Code does not show the step of the agent, so nothing proves that it ended." });
       for (const { name, threadId, attempts } of steps) {
         // With more than two tries, none, or a count that is not known, some thread would not be looked at.
-        if (![1, 2].includes(attempts)) return { server, ...known, byHand, reason: "T3 Code does not show how many tries the agent had, or shows none or more than two, so nothing proves that all of them ended." };
+        if (![1, 2].includes(attempts)) return result({ byHand, reason: "T3 Code does not show how many tries the agent had, or shows none or more than two, so nothing proves that all of them ended." });
         const last = threadId ?? (id === seen.child ? seen.threadId : null);
         // T3 Code shows only the thread of the last try.
         const threads = attempts === 2 ? [last, firstThread(id, name)] : [last];
-        if (attempts === 2 && (!last || last === threads[1])) return { server, ...known, byHand, reason: "The agent had two tries, and T3 Code does not show the thread of the second one, so nothing proves that it ended." };
-        for (const thread of threads) {
-          const reason = await host.findSurvivor({ host: agent, threadId: thread, recorded: seen.processes, since, folders: [folder] });
-          if (reason) return { server, ...known, reason };
+        if (attempts === 2 && (!last || last === threads[1])) return result({ byHand, reason: "The agent had two tries, and T3 Code does not show the thread of the second one, so nothing proves that it ended." });
+        checks.push({ key, threads, recorded: recordedFor(key) });
+      }
+    }
+    const surviving = [];
+    for (const { key, threads, recorded } of checks) {
+      for (const thread of threads) {
+        if (callOptions().expired) return result({ reason: EXPIRED });
+        const reason = await checkSurvivor(thread, recorded);
+        if (reason) surviving.push({ key, thread, recorded, reason });
+      }
+    }
+    if (surviving.length === 0) return callOptions().expired ? result({ reason: EXPIRED }) : result({ ended: true });
+    const settleTargets = canSettle ? surviving.filter(({ key }) => !settleKey || key === settleKey) : [];
+    if (settleTargets.length === 0) return result({ reason: surviving[0].reason });
+    let settledAny = false;
+    let pendingTurnReason = null;
+    for (const { thread } of settleTargets) {
+      if (!thread || tried.has(thread)) continue;
+      const showBudget = callOptions();
+      if (showBudget.expired) return result({ reason: EXPIRED });
+      const shown = await host.showThread(setup.command, thread, ...showBudget.args).catch(() => null);
+      if (!hasEndedTurn(shown)) {
+        pendingTurnReason ??= "T3 Code has not confirmed that the agent's turn ended.";
+        continue;
+      }
+      const settleBudget = callOptions();
+      if (settleBudget.expired) return result({ reason: EXPIRED });
+      tried.add(thread);
+      if (liveState && !liveState.settled.includes(thread)) liveState.settled.push(thread);
+      try {
+        const reply = await host.settleThread(setup.command, thread, ...settleBudget.args);
+        if (reply?.settled === true) settledAny = true;
+      } catch (error) {
+        const kind = classifySettleError(error);
+        if (kind === "ending") {
+          tried.delete(thread);
+          if (liveState) {
+            const index = liveState.settled.indexOf(thread);
+            if (index !== -1) liveState.settled.splice(index, 1);
+          }
+          pendingTurnReason ??= "T3 Code is still ending the agent's turn.";
+          continue;
+        }
+        if (kind === "unconfirmed") {
+          blockedReason ??= `T3 Code refused to settle the agent's thread: ${error?.message ?? error}`;
+          if (liveState) liveState.unconfirmedReason ??= blockedReason;
+          await markSettleRefused(setup, { run: runs?.[0] ?? null, handoff: stateHandoff, reason: blockedReason }, host);
         }
       }
     }
-    return { server, ...known, ended: true };
+    if (blockedReason) return result({ byHand: true, reason: blockedReason });
+    if (settledAny && !callOptions().expired) {
+      for (const { thread, recorded } of surviving) {
+        if (callOptions().expired) return result({ reason: EXPIRED });
+        const reason = await checkSurvivor(thread, recorded);
+        if (reason) return result({ reason });
+      }
+      return callOptions().expired ? result({ reason: EXPIRED }) : result({ ended: true });
+    }
+    return result({ reason: pendingTurnReason ?? surviving[0].reason });
   } catch (error) {
-    return { server, ...known, reason: `The end could not be checked: ${error?.message ?? error}` };
+    return result({ reason: `The end could not be checked: ${error?.message ?? error}` });
   }
 }

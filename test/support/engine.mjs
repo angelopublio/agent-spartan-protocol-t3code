@@ -143,6 +143,8 @@ export function createServer({ agent, crashes = [], survives = 0, lingers = 8, t
     points: [], // every point a crash can be asked for, in the order it was reached
     events: [], // what happened, for the assertions
     notifications: [],
+    settledThreads: [],
+    onSettle: null,
     beforeReturn: null, // what happens while the server is down
     cancelsAt: null, // the point at which the human cancels the run
     onReplay: null, // what happens when a step gives its kept result again, by its name
@@ -370,7 +372,12 @@ export function createServer({ agent, crashes = [], survives = 0, lingers = 8, t
     const messages = [];
     server.threads.set(threadId, { thread, messages, options, step: step.name });
     step.threadId = threadId;
-    const command = options.runtimeMode === "auto-accept-edits" ? "/opt/codex app-server" : "/opt/claude";
+    const command =
+      options.runtimeMode === "auto-accept-edits"
+        ? "/opt/codex app-server"
+        : options.title?.includes("(antigravity ")
+          ? "/opt/agy acp"
+          : "/opt/claude";
     const process = { pid, ppid: SERVER_PID, pgid: pid, start: server.clock, command, threadId, checks: Infinity };
     processes.push(process);
     return { process, thread, messages };
@@ -499,13 +506,26 @@ export function createServer({ agent, crashes = [], survives = 0, lingers = 8, t
         : typeof profiles === "string"
           ? parseAccountProfiles(profiles)
           : parseAccountProfiles(JSON.stringify(profiles)),
-    showRun: async (command, id) => {
+    showRun: async (command, id, options) => {
       const { status, detail, result, steps } = server.runs.get(id);
       return structuredClone({ run: { runId: id, status, detail, result }, steps: [...steps.values()] });
     },
-    showThread: async (command, id) => {
+    showThread: async (command, id, options) => {
       const { thread, messages } = server.threads.get(id);
       return structuredClone({ thread, messages, error: null });
+    },
+    settleThread: async (command, id, options) => {
+      server.settledThreads.push(id);
+      server.events.push(`settle ${id}`);
+      const record = server.threads.get(id);
+      if (server.onSettle) return server.onSettle(id, { server, record, timeout: options?.timeout, processes: processes.filter((p) => p.threadId === id) });
+      if (record?.thread?.status === "running" || record?.thread?.activeRunId) {
+        throw new Error(`Thread ${id} is still running. Stop it before settling.`);
+      }
+      for (const process of processes) {
+        if (process.threadId === id && process.checks !== Infinity) process.checks = Math.min(process.checks, 1);
+      }
+      return { threadId: id, settled: true };
     },
     agentProcesses: (request) => agentProcesses({ ...request, serverPid: SERVER_PID }, fakeSystem),
     findSurvivor: (request) => {
@@ -556,7 +576,7 @@ export function createServer({ agent, crashes = [], survives = 0, lingers = 8, t
   };
   server.working = () => [...server.runs.values()].filter((run) => !run.ended);
   /** Whether a process of an implementer is there, and the human who ends every process. */
-  server.hasImplementer = () => processes.some(({ checks, command }) => checks > 0 && command.includes("claude"));
+  server.hasImplementer = () => processes.some(({ checks, command }) => checks > 0 && !command.includes("codex"));
   server.endProcesses = () => {
     processes = [];
     survives = 0;

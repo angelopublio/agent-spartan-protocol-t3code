@@ -44,11 +44,16 @@ test("the workflow code has no timer, no Full access and no synchronous command"
 test("the host reads T3 Code's answers and reports a command that fails", async (t) => {
   const folder = await temporary(t);
   const command = path.join(folder, "t3");
-  await writeFile(command, `#!/bin/sh\n[ "$3" = missing ] && { echo "no such run" >&2; exit 1; }\nprintf '{"arguments":"%s"}' "$*"\n`);
+  await writeFile(
+    command,
+    `#!/bin/sh\n[ "$3" = slow ] && { sleep 2; exit 0; }\n[ "$3" = missing ] && { echo "no such run" >&2; exit 1; }\nprintf '{"arguments":"%s"}' "$*"\n`,
+  );
   await chmod(command, 0o755);
   const host = createHost();
   assert.deepEqual(await host.showRun(command, "run-1"), { arguments: "workflow show run-1 --json" });
   assert.deepEqual(await host.showThread(command, "workflow:1"), { arguments: "thread show workflow:1 --json --messages 20" });
+  assert.deepEqual(await host.settleThread(command, "workflow:1"), { arguments: "thread settle workflow:1 --json" });
+  await assert.rejects(host.settleThread(command, "slow", { timeout: 100 }));
   await assert.rejects(host.showRun(command, "missing"), /no such run/);
   assert.equal(host.serverId(), createHost().serverId());
   assert.ok((await host.temporaryFolders()).includes(await realpath(os.tmpdir())));
@@ -105,6 +110,22 @@ test("what cannot be seen cannot be confirmed", async () => {
   assert.match(await check(machine([]), { recorded: [] }), /not seen/);
   assert.match(await check(machine([]), { threadId: null }), /not known/);
   assert.match(await check({ supported: false }), /only be confirmed on macOS/);
+
+  // Deadline caps each system call timeout and rejects late confirmation after expiration.
+  const seenTimeouts = [];
+  let clock = 59_000;
+  const timed = {
+    supported: true,
+    list: async (timeout) => (seenTimeouts.push(["list", timeout]), (clock += 500), []),
+    withThread: async (_id, timeout) => (seenTimeouts.push(["withThread", timeout]), (clock += 19_000), []),
+    foldersOf: async (_pids, timeout) => (seenTimeouts.push(["foldersOf", timeout]), new Map()),
+  };
+  const late = await findSurvivor(
+    { host: "Antigravity", threadId: "workflow:1", recorded: [], since: at, folders: ["/work/copy"], deadline: 60_000, now: () => clock },
+    timed,
+  );
+  assert.match(late ?? "", /expired/);
+  assert.deepEqual(seenTimeouts, [["list", 1000], ["withThread", 500]]);
 });
 
 test("a reply is stored whole, once, and never replaced", async (t) => {

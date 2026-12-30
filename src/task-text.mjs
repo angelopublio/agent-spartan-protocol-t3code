@@ -1,15 +1,15 @@
 // What the workflow writes in a task: from the text of a task to the text after one write. The file
 // itself is written by task-store.mjs. Only the parts named here change, and every other byte stays.
 
+import { formatInvocation, hostDescriptor, resolveVendor } from "./hosts.mjs";
 import { findVerdicts, firstEntry, firstLimitRecord, hasTaskLine, outline, readRecord } from "./task-file.mjs";
 
 const CLEAR = "No proposal is outstanding.";
 const PROTECTED = "The review headings below are protected state: compaction may shorten the text under them, but never removes, merges or rewords a heading.";
 const LIST_ITEM = /^\s*(?:[-*+]|\d+[.)])\s|^\s+\S/;
 
-export const VENDORS = { Codex: "OpenAI", "Claude Code": "Anthropic" };
 /** Who ran a round, as the task and the prompts name it. */
-export const attribution = ({ host, model, effort, vendor = VENDORS[host] }) => `${host} through T3 Code, ${model}, ${effort} effort, vendor ${vendor}`;
+export const attribution = ({ host, model, effort, vendor = resolveVendor(host, model) }) => `${host} through T3 Code, ${model}, ${effort} effort, vendor ${vendor}`;
 
 /** Collects changes to a text and makes them all at once. Each one keeps to its own lines. */
 function edit(text) {
@@ -134,14 +134,14 @@ function nested(title, text) {
 }
 
 /** The two blocks of a handoff. */
-export const envelope = ({ route, binding, role, handoff, permission, invocation, prompt }) => `\`\`\`text
+export const envelope = ({ route, binding, role, handoff, permission, invocation = hostDescriptor(route.host).invocation, prompt }) => `\`\`\`text
 Recommended execution (human decides):
 - Host: ${route.host} (the repository binds ${binding} to ${route.host})
 - Model and effort: ${route.model} at ${route.effort} effort
 - Role: ${role}
 - Handoff: ${handoff}
 - Permission: ${permission}
-- Invocation: \`${invocation}\`, passing the prompt block below as the argument
+- Invocation: ${formatInvocation(invocation)}
 \`\`\`
 
 \`\`\`text
@@ -155,7 +155,6 @@ const reviewEnvelope = ({ reviewer }, { taskPath, handoff, reviewed }) =>
     role: "reviewer",
     handoff,
     permission: "read-only",
-    invocation: "$spartan",
     prompt: `Open \`${taskPath}\` (handoff ${handoff}).
 
 Act as reviewer. Review the implementation against the task's plan and acceptance criteria. Since the previous review, the implementation was corrected to resolve the findings of ${reviewed}. Return exactly one APPROVED, CHANGES_REQUESTED, or BLOCKED verdict with findings, evidence, and the host, model, effort, and vendor you actually ran. Change no repository file. Run only checks that write nothing. A write failure from a check you could not run is not a product defect.`,
@@ -170,7 +169,7 @@ Run the relevant repository checks and update the same task file.
 Return only the next handoff, or a completion notice if no work remains.`;
 
 const closingEnvelope = ({ implementer }, { taskPath, handoff }) =>
-  envelope({ route: implementer, binding: "implementer", role: "implementer", handoff, permission: "writable", invocation: "/spartan", prompt: closingPrompt({ taskPath, handoff }) });
+  envelope({ route: implementer, binding: "implementer", role: "implementer", handoff, permission: "writable", prompt: closingPrompt({ taskPath, handoff }) });
 
 const BLOCKED = { status: "blocked", next_role: "human-operator", next_handoff_id: "none" };
 const reviewName = ({ number, limit, verdict, handoff }) => (verdict === "BLOCKED" ? `the implementation review of ${handoff}` : `implementation review ${number} of ${limit} (${handoff})`);

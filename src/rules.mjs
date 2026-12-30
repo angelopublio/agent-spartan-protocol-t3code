@@ -2,6 +2,7 @@
 // the task, the text of AGENTS.md, the stored replies and the state that the workflow keeps.
 
 import { changedParts, PROJECT } from "./checkout.mjs";
+import { checkActiveRoutes } from "./hosts.mjs";
 import { checkReply, readReply } from "./replies.mjs";
 import { checkRoute } from "./route-check.mjs";
 import { stop } from "./stops.mjs";
@@ -25,20 +26,21 @@ import {
 import { hashOf } from "./task-store.mjs";
 import { closingPrompt, isNone, readOwnStop } from "./task-text.mjs";
 
-const HOSTS = { "reviewer.implementation": "Codex", implementer: "Claude Code" };
+const ACTIVE_BINDINGS = ["reviewer.implementation", "implementer"];
 
 /** The two routes, declared account profile (or null) and review cycles that AGENTS.md declares, or a stop. */
 export function readProject(agentsText) {
   const routes = {};
-  for (const [binding, host] of Object.entries(HOSTS)) {
+  for (const binding of ACTIVE_BINDINGS) {
     const found = checkRoute(agentsText, { binding });
     if (!found.ok) return stop("route", found.message);
-    if (found.route.host !== host) return stop("route", `"${binding}" is bound to ${found.route.host}; only ${host} is supported.`);
     routes[binding] = found.route;
   }
+  const checked = checkActiveRoutes({ reviewer: routes["reviewer.implementation"], implementer: routes.implementer });
+  if (!checked.ok) return stop("route", checked.reason);
   return {
-    reviewer: routes["reviewer.implementation"],
-    implementer: routes.implementer,
+    reviewer: checked.reviewer,
+    implementer: checked.implementer,
     accountProfile: routes["reviewer.implementation"].accountProfile,
     cycles: readReviewCycles(agentsText),
   };

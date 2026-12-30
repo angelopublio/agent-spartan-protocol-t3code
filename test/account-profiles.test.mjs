@@ -7,9 +7,9 @@ import { once } from "node:events";
 import { chmod, mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { after, before, describe, it } from "node:test";
+import { describe, it } from "node:test";
 
-import { createProfileRecord, parseAccountProfiles, profileDigest, readAccountProfiles } from "../src/account-profiles.mjs";
+import { createProfileRecord, parseAccountProfiles, readAccountProfiles, readRunProfile } from "../src/account-profiles.mjs";
 import { sectionText } from "../src/task-file.mjs";
 import { standIns, summaryText } from "./support/agents.mjs";
 import { createServer, loseDisk } from "./support/engine.mjs";
@@ -62,17 +62,6 @@ describe("account profiles registry parsing and duplicate-key rejection", () => 
 });
 
 describe("precedence order, custom profiles and entry-only execution", { concurrency: 4 }, () => {
-  let home;
-  const { HOME, XDG_CONFIG_HOME } = process.env;
-  before(async () => {
-    home = await mkdtemp(path.join(await realpath(os.tmpdir()), "spartan-prof-home-"));
-    Object.assign(process.env, { HOME: home, XDG_CONFIG_HOME: home });
-  });
-  after(async () => {
-    Object.assign(process.env, { HOME, ...(XDG_CONFIG_HOME === undefined ? {} : { XDG_CONFIG_HOME }) });
-    await rm(home, { recursive: true, force: true });
-  });
-
   it("single custom profile and constructor alias work without personal or work", async (t) => {
     for (const [alias, profiles, expected] of [
       ["cobalt", CUSTOM_SINGLE, ["opaque-codex-11", "opaque-claude-22"]],
@@ -88,7 +77,7 @@ describe("precedence order, custom profiles and entry-only execution", { concurr
     }
   });
 
-  it("covers the full precedence order: table > project > custom machine default > implicit personal", async (t) => {
+  it("covers the full precedence order: table > custom machine default > implicit personal", async (t) => {
     const withPersonal = {
       profiles: {
         personal: { Codex: "imp-codex", "Claude Code": "imp-claude" },
@@ -97,7 +86,7 @@ describe("precedence order, custom profiles and entry-only execution", { concurr
       },
     };
     {
-      const project = await makeProject(t, { agents: agentsFile({ profile: "cobalt" }), accountProfile: "amber" });
+      const project = await makeProject(t, { agents: agentsFile({ profile: "cobalt" }) });
       const server = createServer({ agent: standIns({ verdicts: ["APPROVED"] }), profiles: CUSTOM_MULTI });
       const run = await server.start(project.input);
       assert.equal(run.status, "completed", run.detail);
@@ -105,18 +94,7 @@ describe("precedence order, custom profiles and entry-only execution", { concurr
       assert.deepEqual([...server.threads.values()].map(({ options }) => options.model.instanceId), ["opaque-codex-11", "opaque-claude-22"]);
     }
     {
-      const project = await makeProject(t, { agents: agentsFile({ profile: "" }), accountProfile: "cobalt" });
-      const server = createServer({ agent: standIns({ verdicts: ["APPROVED"] }), profiles: CUSTOM_MULTI });
-      const run = await server.start(project.input);
-      assert.equal(run.status, "completed", run.detail);
-      assert.deepEqual(run.result.accountProfile, { alias: "cobalt", source: "project" });
-      assert.equal(run.title, "sp-0002 last-items [cobalt, project]");
-      assert.deepEqual([...server.threads.values()].map(({ options }) => options.model.instanceId), ["opaque-codex-11", "opaque-claude-22"]);
-    }
-    {
       const project = await makeProject(t, { agents: agentsFile({ profile: "" }) });
-      await writeFile(path.join(home, ".gitconfig"), "[spartan]\n\tt3AccountProfile = cobalt\n");
-      t.after(() => rm(path.join(home, ".gitconfig"), { force: true }));
       const server = createServer({ agent: standIns({ verdicts: ["APPROVED"] }), profiles: CUSTOM_MULTI });
       const run = await server.start(project.input);
       assert.equal(run.status, "completed", run.detail);
@@ -136,8 +114,8 @@ describe("precedence order, custom profiles and entry-only execution", { concurr
     }
   });
 
-  it("changing only the repeated table name switches both providers on first use despite a different project default", async (t) => {
-    const project = await makeProject(t, { agents: agentsFile({ profile: "cobalt" }), accountProfile: "amber" });
+  it("changing only the repeated table name switches both providers on first use", async (t) => {
+    const project = await makeProject(t, { agents: agentsFile({ profile: "cobalt" }) });
     await writeFile(path.join(project.repository, "AGENTS.md"), agentsFile({ profile: "constructor" }));
     const server = createServer({ agent: standIns({ verdicts: ["APPROVED"] }), profiles: CUSTOM_MULTI });
     const run = await server.start(project.input);
@@ -145,16 +123,24 @@ describe("precedence order, custom profiles and entry-only execution", { concurr
     assert.deepEqual([...server.threads.values()].map(({ options }) => options.model.instanceId), ["opaque-codex-55", "opaque-claude-66"]);
   });
 
-  it("obsolete Git settings cannot select an account when registry lacks the profile", async (t) => {
+  it("obsolete Git settings cannot select an account when registry lacks the profile or table is blank", async (t) => {
     const project = await makeProject(t, { agents: agentsFile({ profile: "ghost" }) });
     await git(project.repository, "config", "--local", "spartan.t3Context", "ghost");
     await git(project.repository, "config", "--local", "spartan.t3Codex", "legacy-codex");
     await git(project.repository, "config", "--local", "spartan.t3Claude", "legacy-claude");
+    await git(project.repository, "config", "--local", "spartan.t3AccountProfile", "cobalt");
     const server = createServer({ agent: standIns({ verdicts: ["APPROVED"] }), profiles: CUSTOM_SINGLE });
     const run = await server.start(project.input);
     assert.equal(run.status, "stopped");
     assert.match(run.detail, /stopped \(account-profile\).+"ghost"/);
     assert.deepEqual(agentsIn(server.events), []);
+
+    // Even with a blank table column, obsolete spartan.t3AccountProfile is ignored in favor of the machine default.
+    const blank = await makeProject(t, { agents: agentsFile({ profile: "" }) });
+    await git(blank.repository, "config", "--local", "spartan.t3AccountProfile", "cobalt");
+    const runBlank = await createServer({ agent: standIns({ verdicts: ["APPROVED"] }), profiles: CUSTOM_MULTI }).start(blank.input);
+    assert.equal(runBlank.status, "completed", runBlank.detail);
+    assert.deepEqual(runBlank.result.accountProfile, { alias: "amber", source: "machine" });
   });
 
   it("keeps starting instances, title and source across edits during correction and closing without further registry reads", async (t) => {
@@ -173,9 +159,8 @@ describe("precedence order, custom profiles and entry-only execution", { concurr
             titlesSeen.push(main.title);
           },
           "corrector: start": async () => {
-            // Mutate table, project setting and break profiles.json mid-run!
+            // Mutate table and break profiles.json mid-run!
             await writeFile(path.join(project.repository, "AGENTS.md"), agentsFile({ profile: "amber" }));
-            await git(project.repository, "config", "--local", "spartan.t3AccountProfile", "amber");
             await writeFile(regFile, "{broken-mid-run");
           },
           "closer: start": async () => {
@@ -244,11 +229,11 @@ describe("precedence order, custom profiles and entry-only execution", { concurr
       assert.match(r1.detail, /stopped \(interrupted\).+Account profile: cobalt \(source: table\)\./);
       assert.equal(r1.title, "sp-0002 [cobalt, table]");
 
-      // Move same alias from table -> project setting and edit unrelated host/profile in registry.
+      // Move same alias from table -> machine default and edit unrelated host/profile in registry.
       await writeFile(path.join(project.repository, "AGENTS.md"), agentsFile({ profile: "" }));
-      await git(project.repository, "config", "--local", "spartan.t3AccountProfile", "cobalt");
       const editedRegistry = {
         ...CUSTOM_MULTI,
+        default: "cobalt",
         profiles: {
           ...CUSTOM_MULTI.profiles,
           cobalt: { ...CUSTOM_MULTI.profiles.cobalt, Antigravity: "unused-updated" },
@@ -258,18 +243,23 @@ describe("precedence order, custom profiles and entry-only execution", { concurr
       const s2 = createServer({ agent: standIns({ verdicts: ["APPROVED"] }), profiles: editedRegistry });
       const r2 = await s2.start(project.input);
       assert.equal(r2.status, "completed", r2.detail);
-      assert.equal(r2.title, "sp-0002 [cobalt, project]");
-      assert.deepEqual(r2.result.accountProfile, { alias: "cobalt", source: "project" });
+      assert.equal(r2.title, "sp-0002 [cobalt, machine]");
+      assert.deepEqual(r2.result.accountProfile, { alias: "cobalt", source: "machine" });
       assert.equal(r2.result.review, "2 of 3");
       assert.deepEqual(headingsOf(await project.readTask()), [
         "### Implementation review 1 of 3, HX-004: CHANGES_REQUESTED",
         "### Implementation review 2 of 3, HX-005: APPROVED",
       ]);
       assert.deepEqual(await project.readProfileRecord(), {
-        version: 1,
+        version: 2,
         taskPath: TASK_PATH,
         alias: "cobalt",
-        digest: profileDigest({ Codex: "opaque-codex-11", "Claude Code": "opaque-claude-22" }),
+        phases: {
+          implementation: {
+            "reviewer.implementation": { host: "Codex", instanceId: "opaque-codex-11" },
+            implementer: { host: "Claude Code", instanceId: "opaque-claude-22" },
+          },
+        },
       });
       assert.deepEqual([...s2.threads.values()].map(({ options }) => options.model.instanceId), ["opaque-codex-11", "opaque-claude-22"]);
     }
@@ -309,35 +299,10 @@ describe("rejections at entry without fallback", { concurrency: 4 }, () => {
         reason: /rename it to "Account profile"/,
       },
       {
-        name: "typo in table does not fall back to project setting or machine default",
+        name: "typo in table does not fall back to machine default",
         agents: agentsFile({ profile: "coblat" }),
-        accountProfile: "cobalt",
         code: "account-profile",
         reason: /"coblat".+table.+not registered/,
-      },
-      {
-        name: "typo in project setting does not fall back to machine default",
-        agents: agentsFile({ profile: "" }),
-        accountProfile: "coblat",
-        code: "account-profile",
-        reason: /"coblat".+spartan\.t3AccountProfile.+not registered/,
-      },
-      {
-        name: "blank local project setting does not fall back to machine default",
-        agents: agentsFile({ profile: "" }),
-        accountProfile: "   ",
-        code: "settings",
-        reason: /spartan\.t3AccountProfile.+blank/,
-      },
-      {
-        name: "duplicate local project setting does not fall back to machine default",
-        agents: agentsFile({ profile: "" }),
-        before: async (project) => {
-          await git(project.repository, "config", "--local", "spartan.t3AccountProfile", "cobalt");
-          await git(project.repository, "config", "--local", "--add", "spartan.t3AccountProfile", "amber");
-        },
-        code: "settings",
-        reason: /spartan\.t3AccountProfile.+2 times/,
       },
       {
         name: "unregistered custom machine default",
@@ -376,7 +341,7 @@ describe("rejections at entry without fallback", { concurrency: 4 }, () => {
     ];
 
     for (const c of cases) {
-      const project = await makeProject(t, { agents: c.agents, accountProfile: c.accountProfile ?? null });
+      const project = await makeProject(t, { agents: c.agents });
       await c.before?.(project);
       const server = createServer({ agent: standIns({ verdicts: ["APPROVED"] }), profiles: c.profiles ?? CUSTOM_MULTI });
       const run = await server.start(project.input);
@@ -439,7 +404,10 @@ describe("continuity, restart resumption and byte-for-byte holds", { concurrency
       await createProfileRecord(project.profileFile, {
         taskPath: "spartan/tasks/0002-other-slug.md",
         alias: "example",
-        digest: profileDigest({ Codex: "codex-instance", "Claude Code": "claude-instance" }),
+        bindings: {
+          "reviewer.implementation": { host: "Codex", instanceId: "codex-instance" },
+          implementer: { host: "Claude Code", instanceId: "claude-instance" },
+        },
       });
       const run = await createServer({ agent: standIns({ verdicts: ["APPROVED"] }) }).start(project.input);
       assert.match(run.detail, /stopped \(account-profile-changed\).+0002-other-slug\.md/);
@@ -459,7 +427,14 @@ describe("continuity, restart resumption and byte-for-byte holds", { concurrency
     t.after(() => rm(opsRoot, { recursive: true, force: true }));
     const metaDir = path.join(opsRoot, ".spartan-t3code");
     const target = path.join(metaDir, "0002-account-profile.json");
-    const record = { taskPath: TASK_PATH, alias: "cobalt", digest: profileDigest({ Codex: "c1", "Claude Code": "cl1" }) };
+    const record = {
+      taskPath: TASK_PATH,
+      alias: "cobalt",
+      bindings: {
+        "reviewer.implementation": { host: "Codex", instanceId: "c1" },
+        implementer: { host: "Claude Code", instanceId: "cl1" },
+      },
+    };
 
     for (const effect of ["link", "rm"]) {
       const sub = path.join(opsRoot, `run-${effect}`);
@@ -545,21 +520,19 @@ describe("continuity, restart resumption and byte-for-byte holds", { concurrency
       assert.deepEqual(agentsIn(server.events), []);
     }
 
-    // 3. Same-ID crash replay at `before task write 1` with source-only change (`table` -> `project`) succeeds and shows new source!
+    // 3. Same-ID crash replay at `before task write 1` with source-only change (implicit -> explicit machine default) succeeds and shows new source!
     {
-      const project = await makeProject(t, { agents: agentsFile({ profile: "" }), accountProfile: "cobalt" });
-      let registry = structuredClone(CUSTOM_MULTI);
-      registry.default = "cobalt";
+      const project = await makeProject(t, { agents: agentsFile({ profile: "" }) });
+      let registry = { profiles: { personal: CUSTOM_MULTI.profiles.cobalt } };
       const server = createServer({ agent: standIns({ verdicts: ["APPROVED"] }), crashes: ["before task write 1"] });
       server.host.accountProfiles = async () => parseAccountProfiles(JSON.stringify(registry));
       server.beforeReturn = async () => {
-        // Move source from project -> machine default (no tracked file edit so review stays valid).
-        await git(project.repository, "config", "--local", "--unset", "spartan.t3AccountProfile");
+        registry = { default: "personal", profiles: registry.profiles };
       };
       const run = await server.start(project.input);
       assert.equal(run.status, "completed", run.detail);
-      assert.equal(run.title, "sp-0002 last-items [cobalt, machine]");
-      assert.deepEqual(run.result.accountProfile, { alias: "cobalt", source: "machine" });
+      assert.equal(run.title, "sp-0002 last-items [personal, machine]");
+      assert.deepEqual(run.result.accountProfile, { alias: "personal", source: "machine" });
     }
 
     // 4. Earlier `recorded` state protected byte-for-byte on a new run with broken profile.
@@ -738,13 +711,20 @@ describe("cancellation visibility", { concurrency: 4 }, () => {
       assert.match(server.notifications[0].message, /Account profile: cobalt \(source: table\)\./);
     }
     {
-      const project = await makeProject(t, { agents: agentsFile({ profile: "" }), accountProfile: "cobalt" });
+      const project = await makeProject(t, { agents: agentsFile({ profile: "" }) });
       const server = createServer({ agent: standIns({ verdicts: ["CHANGES_REQUESTED", "APPROVED"] }), profiles: CUSTOM_MULTI });
       server.beforeReturn = () => server.cancelAll("Not now.");
       server.crashAt("before HX-005 reviewer.implementation 2 of 3");
       const run = await server.start(project.input);
       assert.equal(run.status, "cancelled");
-      assert.match(server.notifications[0].message, /Account profile: cobalt \(source: project\)\./);
+      assert.match(server.notifications[0].message, /Account profile: amber \(source: machine\)\./);
     }
+  });
+
+  it("reads legacy run metadata carrying source 'project' without failing", async (t) => {
+    const project = await makeProject(t);
+    await mkdir(path.dirname(project.runProfileFile), { recursive: true });
+    await writeFile(project.runProfileFile, `${JSON.stringify({ runId: "run-old", alias: "cobalt", source: "project" })}\n`);
+    assert.deepEqual(await readRunProfile(project.runProfileFile, "run-old"), { alias: "cobalt", source: "project" });
   });
 });

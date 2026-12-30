@@ -5,6 +5,7 @@ import { randomUUID } from "node:crypto";
 import { link, mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 
+import { resolveVendor } from "./hosts.mjs";
 import { blankCodeBlocks } from "./route-check.mjs";
 import { isHandoffId, summaryStart } from "./task-file.mjs";
 
@@ -40,6 +41,10 @@ export function checkReply(text, { handoff, route }) {
     if (reply[field] !== route[field]) {
       return { ok: false, reason: `The reply names the ${field} "${reply[field]}"; the Agent hosts table binds "${route[field]}".` };
     }
+  }
+  const vendor = route.vendor ?? resolveVendor(route.host, route.model);
+  if (!vendor || reply.vendor !== vendor) {
+    return { ok: false, reason: `The reply names the vendor "${reply.vendor}"; expected "${vendor ?? "unknown"}" for ${route.host} (${route.model}).` };
   }
   return reply;
 }
