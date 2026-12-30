@@ -8,8 +8,8 @@ import { createHash } from "node:crypto";
 import { parseAccountProfiles, readAccountProfiles } from "../../src/account-profiles.mjs";
 import { agentProcesses, findSurvivor } from "../../src/processes.mjs";
 import { replaceFile } from "../../src/task-store.mjs";
-import { AGENT_WORKFLOW, defineWorkflows, REVIEW_WORKFLOW } from "../../src/workflow.mjs";
-import { DEFAULT_PROFILES } from "./project.mjs";
+import { AGENT_WORKFLOW, defineWorkflows, PLAN_WORKFLOW, REVIEW_WORKFLOW } from "../../src/workflow.mjs";
+import { DEFAULT_PROFILES, testCopiesRoot } from "./project.mjs";
 
 /**
  * From one point on, such as `before task write 2`, no write of the workflow works any more, until
@@ -134,12 +134,15 @@ const turn = () => new Promise((resolve) => setImmediate(resolve));
  * @param {number | null} [options.survives] For how many checks an agent's process outlives a crash; null for ever.
  * @param {number | null} [options.lingers] The same after the agent's turn, with the server up: T3 Code keeps an idle agent for a while.
  */
-export function createServer({ agent, crashes = [], survives = 0, lingers = 8, temporaryFolders = [], profiles = DEFAULT_PROFILES, profilesFile = null }) {
+export function createServer({ agent, crashes = [], survives = 0, lingers = 8, reviewCopiesFolder = null, profiles = DEFAULT_PROFILES, profilesFile = null }) {
   const server = {
     boot: 1,
     clock: Date.now(),
     runs: new Map(),
     threads: new Map(),
+    projects: new Map(),
+    projectAdds: [],
+    onAddProject: null,
     points: [], // every point a crash can be asked for, in the order it was reached
     events: [], // what happened, for the assertions
     notifications: [],
@@ -441,7 +444,7 @@ export function createServer({ agent, crashes = [], survives = 0, lingers = 8, t
   }
 
   async function execute(definition, run) {
-    const isAgent = definition.name !== REVIEW_WORKFLOW;
+    const isAgent = ![REVIEW_WORKFLOW, PLAN_WORKFLOW].includes(definition.name);
     if (isAgent) busy += 1;
     try {
       for (;;) {
@@ -498,7 +501,18 @@ export function createServer({ agent, crashes = [], survives = 0, lingers = 8, t
   const host = {
     serverId: () => `server-${server.boot}`,
     now: () => server.clock,
-    temporaryFolders: async () => temporaryFolders,
+    reviewCopiesFolder: async () => reviewCopiesFolder ?? testCopiesRoot(),
+    addProject: async (command, folder, title) => {
+      server.projectAdds.push({ command, folder, title });
+      if (server.onAddProject) return server.onAddProject({ command, folder, title, server });
+      if (server.projects.has(folder)) {
+        const error = new Error(`Command failed: ${command} project add ${folder} --title ${title}\nAn active project already exists for ${folder}`);
+        error.code = 1;
+        error.stderr = `An active project already exists for ${folder}\n`;
+        throw error;
+      }
+      server.projects.set(folder, title);
+    },
     restartSetting: async () => ({ on: false }),
     accountProfiles: async () =>
       profilesFile !== null
@@ -562,9 +576,19 @@ export function createServer({ agent, crashes = [], survives = 0, lingers = 8, t
     await run.done;
     return run;
   };
+  /** Starts a plan review run without waiting for it. */
+  server.beginPlan = (payload) => launch(definitions.get(PLAN_WORKFLOW), payload, `human-plan-${(started += 1)}`);
+  /** Starts a plan review run and waits until it ends. */
+  server.startPlan = async (payload) => {
+    const run = server.beginPlan(payload);
+    await run.done;
+    return run;
+  };
   /** Cancels the runs that the human started, as the human would. */
   server.cancelAll = (reason) => {
-    for (const run of server.runs.values()) if (run.workflow === REVIEW_WORKFLOW) Object.assign(run, { cancelled: true, detail: reason });
+    for (const run of server.runs.values()) {
+      if ([REVIEW_WORKFLOW, PLAN_WORKFLOW].includes(run.workflow)) Object.assign(run, { cancelled: true, detail: reason });
+    }
   };
   /** Asks for one more crash, for a server that already worked without any. */
   server.crashAt = (point) => pending.push(point);

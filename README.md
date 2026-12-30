@@ -2,9 +2,44 @@
 
 Use the [Agent Spartan Protocol](https://github.com/angelopublio/agent-spartan-protocol) with [T3 Code](https://github.com/pingdotgg/t3code).
 
-This project is at an early stage. It has one workflow, which conducts the implementation review of a Spartan task.
+This project is at an early stage. It has two workflows, which conduct the plan review and the implementation review of a Spartan task.
 
 Coding agents working in this repository follow [AGENTS.md](AGENTS.md).
+
+## Plan review workflow
+
+You start a run for one named task whose plan is waiting for a review. The run then goes on by itself:
+
+1. Antigravity reviews a disposable copy in Auto, and the workflow stores the reply in `.spartan-t3code/plan/NNNN/`.
+2. `CHANGES_REQUESTED` below the limit: Claude Code corrects only `Scope`, `Out of Scope`, `Acceptance Criteria` and `Implementation Plan` in a new copy. The workflow checks that nothing else changed and writes the review entry, the four sections, `Work Completed`, `Evidence` and the next review handoff in one write. Back to 1.
+3. `CHANGES_REQUESTED` at the limit: the workflow records the review and issues the shipped read-only arbiter handoff for `arbiter.plan`, which you start. Without `arbiter.plan`, or when a `manual` limit starts next or a lower limit is already exhausted, it records the review and blocks the task.
+4. `BLOCKED`: the workflow records the review without a number and blocks the task. A valid `BLOCKED` from the planner also records the review and blocks the task with the planner's reason.
+5. `APPROVED`: the workflow records the review, sets `task_type: implementation` and `phase: implementing`, issues the writable implementer handoff from the `implementer` row, notifies you and ends. It starts no implementer and no arbiter.
+
+The workflow keeps no state file and no profile record between runs. Each reply filename includes the handoff, the beginning of the hash of the reviewed task text, and the effective review limit.
+
+| What is there | What the run does |
+| --- | --- |
+| No reply, and another review fits | Review in a new copy, then store the reply |
+| No reply, and no other review fits | Stop without writing |
+| A reply for another text of the task | Stop with `task-changed`; restore that text or adopt the reply by hand |
+| A reply for another effective limit | Stop with `state`; reconcile the limit or adopt the reply by hand |
+| `APPROVED` | Record it, move the task to implementation, issue the implementer handoff, notify and end |
+| `CHANGES_REQUESTED` below the limit | Correct the four sections in a new copy, then record the review, correction and next handoff in one write |
+| `CHANGES_REQUESTED` at the limit | Record it and issue the arbiter handoff (or block when no arbiter is bound, a `manual` limit starts next, or a lower limit is already exhausted) |
+| `BLOCKED` | Record it without a number and block |
+
+**Start a plan review run:**
+
+```sh
+t3 workflow start spartan-plan-review \
+  --key <any new name> \
+  --input '{"repository": "<absolute path of the code repository>", "task": "0002"}'
+```
+
+Add `"confirmedLimit": 5` (or `"manual"`) when the task records a plan limit change that is yours. A limit change added during a plan review is not accepted: the reply is refused with `original-changed`.
+
+**What it does not detect, and ways on after a stop.** Because Antigravity reviews in Auto and Claude Code corrects in Auto, either agent could write outside the copy; on every stop, interruption or cancellation of a plan stage, the workflow compares the code repository, the task and the stored replies against the snapshot from before the stage (or says when comparison was unavailable), and detects no changes in other folders. On a stop or interruption after a plan reviewer starts, the workflow ends the agent and pauses 15 seconds. If T3 Code goes down, the run writes nothing more, starts no agent and stops with `interrupted`; if a write or reply store may have completed before the crash, the notice reports what is on disk and asks you to look at the task and at the old conversation. Before starting a new run after a stop, interruption or cancellation, check in T3 Code that the old conversation has ended, because this workflow does not confirm it. A new run reuses a stored reply for the same task text and effective limit, and makes an unfinished correction again from the beginning. After a block, an arbiter handoff, a limit mismatch or a `task-changed` stop, handle the task by hand (or restore the reviewed task text).
 
 ## Implementation review workflow
 
@@ -37,34 +72,67 @@ The workflow also refuses many texts in another form, as a help. It does not pro
 
 An agent can miss such a text, or be misled by it. These protections do not depend on that: the reviewer works in a disposable copy, a reply is refused when a file under review changed in that copy, and [the other checks](#what-is-checked-and-what-is-not) are made by the code.
 
+### Disposable review copy
+
+Before each review, and before each correction by the planner, the workflow copies your repository to `~/.cache/spartan-t3code`. In that copy, the reviewer can run tests without touching your files, and the planner edits only the copied task. A reviewer must only review, never edit. As a safeguard, the workflow checks the files under review before the next automatic handoff. If the reviewer or the planner changed any of them, the run stops and tells you. The copy includes the task and files that Git ignores, such as `.env`. You can delete that folder when no run is going on.
+
+Each project gets one folder `<name>-<hash>` below `~/.cache/spartan-t3code`, where `<name>` is the main checkout's folder name and `<hash>` matches the project's queue, so worktrees share the copy and two projects with the same name do not collide. Before a run's first copy, the workflow creates the folder and registers it in T3 Code with `t3 project add <copy> --title "<name> (review copy)"`.
+
 ### Prerequisites
 
 - macOS. The workflow confirms there that an agent has ended. On other systems it cannot, so nothing goes on by itself after a stop in a correction or after T3 Code goes down, and there is no desktop notification.
 - T3 Code 0.1.18, with Workflows on (Settings, Labs).
 - **"Continue threads after restarts" off** in T3 Code (Settings, Maintenance), for all projects and for each one. It is on until you turn it off. With it on, T3 Code resumes an agent by itself after a crash, while the workflow decides, and two agents could change the same files. The run [checks this setting](#the-restart-setting) and does not start an agent while it is on.
-- Codex and the chosen implementer (`Claude Code` or `Antigravity`) signed in to T3 Code, both with the Spartan skill available. The implementer must have Auto available. Unused hosts need neither a login nor a profile mapping.
-  - For Antigravity, make the Spartan skill available once (in `~/.gemini/config/skills` or configured via `skills.json`). The workflow does not scan skill directories at launch; the reviewer and closing briefs invoke the skill, while the correction brief does not use a skill command.
+- The active hosts for the workflow you run signed in to T3 Code with the Spartan skill available, and with Auto available where the pairings table uses `auto`. Unused hosts need neither a login nor a profile mapping.
+  - For Antigravity, make the Spartan skill available once (in `~/.gemini/config/skills` or configured via `skills.json`). The workflow does not scan skill directories at launch; the reviewer and closing briefs invoke the skill, while the correction briefs do not use a skill command.
 - A code repository with an `AGENTS.md` that has:
-  - an `## Agent hosts` table with an `Account profile` column that binds `reviewer.implementation` to `Codex` and `implementer` to either `Claude Code` or `Antigravity`;
+  - an `## Agent hosts` table with an `Account profile` column declaring the active rows for the workflow you run;
   - `Review cycles: <number>` under `## Spartan tasks`.
-- An account profiles registry at `~/.spartan-account-profiles/profiles.json` mapping each profile alias to opaque T3 Code provider instance IDs for the active hosts in `AGENTS.md` (`Codex` and `Claude Code`, or `Codex` and `Antigravity`).
+- An account profiles registry at `~/.spartan-account-profiles/profiles.json` mapping each profile alias to opaque T3 Code provider instance IDs for the active hosts of the workflow you run (`Antigravity` and `Claude Code` for plan review; `Codex` and `Claude Code` or `Antigravity` for implementation review).
 - The task files in a folder outside the code repository, the operations root, at `spartan/tasks/NNNN-<slug>.md`. See [Where the tasks live](#where-the-tasks-live).
 - No Git submodule and no other repository inside the checkout, unless Git ignores it.
 
+### Agent hosts table
+
+Add an `## Agent hosts` section to the code repository's `AGENTS.md` with the six role bindings:
+
+```markdown
+## Agent hosts
+
+| Binding | Host | Account profile | Model | Effort |
+| --- | --- | --- | --- | --- |
+| planner | Claude Code | personal | claude-opus-5-6 | high |
+| reviewer.plan | Antigravity | personal | gemini-4-neon | high |
+| arbiter.plan | Grok Build | personal | grok-4.7 | high |
+| implementer | Antigravity | personal | gemini-4-neon | high |
+| reviewer.implementation | Codex | personal | gpt-6.3-astra | high |
+| arbiter.implementation | Grok Build | personal | grok-4.7 | high |
+```
+
+- **Binding**: the role in the protocol (`planner`, `reviewer.plan`, `arbiter.plan`, `implementer`, `reviewer.implementation`, `arbiter.implementation`).
+- **Host**: the host's exact name (such as `Claude Code`, `Antigravity`, `Codex`, `Grok Build`).
+- **Account profile**: the profile alias from `profiles.json` repeated on every row, or left blank on every row to use the machine default.
+- **Model**: the model identifier as T3 Code names it.
+- **Effort**: the effort level passed to the model.
+
+Only these roles start by themselves: `reviewer.plan`, and `planner` only for plan corrections; `reviewer.implementation`, and `implementer` only for implementation corrections and closing. A person starts the first plan, the first implementation and each arbiter.
+
 ### Supported agent host pairings
 
-Switch a project's implementer between `Claude Code` and `Antigravity` by changing the `implementer` row of its `## Agent hosts` table before first workflow use on a task. `Codex` reviews both pairings.
+Switch a project's implementer between `Claude Code` and `Antigravity` by changing the `implementer` row of its `## Agent hosts` table before first workflow use on a task. `Codex` reviews both implementation pairings. For plan review, `Antigravity` reviews `Claude Code`.
 
 | Binding | Host | Model vendor | Effort option | Runtime mode | Handoff invocation |
 | --- | --- | --- | --- | --- | --- |
+| `reviewer.plan` | `Antigravity` | `Google` (`gemini-*`) | `thought_level` | `auto` | Prose naming the `spartan` skill |
+| `planner` | `Claude Code` | `Anthropic` | `effort` | `auto` | `/spartan` |
 | `reviewer.implementation` | `Codex` | `OpenAI` | `reasoningEffort` | `auto-accept-edits` | `$spartan` |
 | `implementer` | `Claude Code` | `Anthropic` | `effort` | `auto` | `/spartan` |
 | `implementer` | `Antigravity` | `Google` (`gemini-*`) or `Anthropic` (`claude-*`) | `thought_level` | `auto` | Prose naming the `spartan` skill |
 
-- **Vendor independence.** `Codex` fixes vendor `OpenAI` and `Claude Code` fixes vendor `Anthropic`. Multi-vendor `Antigravity` resolves `gemini-*` models to `Google` and `claude-*` models to `Anthropic`; any other model name on `Antigravity` stops with `route` as an unresolved vendor. Same-vendor pairings are refused before either agent starts, with no override.
-- **Unsupported hosts and pairings.** Any other active host or pairing (such as a non-`Codex` reviewer, `Codex` as implementer, or `Grok Build`) stops with `route` before either agent starts or the task advances. The refusal message names the affected binding, the declared host, the reason and the supported choice.
+- **Vendor independence.** `Codex` fixes vendor `OpenAI` and `Claude Code` fixes vendor `Anthropic`. Multi-vendor `Antigravity` resolves `gemini-*` models to `Google` and `claude-*` models to `Anthropic`; any other model name on `Antigravity` stops with `route` as an unresolved vendor. Same-vendor pairings (such as `Antigravity` running a `claude-*` model to review `Claude Code`) are refused before either agent starts, with no override.
+- **Unsupported hosts and pairings.** Any other active host or pairing stops with `route` before either agent starts or the task advances. The refusal message names the affected binding, the declared host, the reason and the supported choice.
 - **Effort options.** The workflow passes the table's model and effort explicitly (`reasoningEffort` for `Codex`, `effort` for `Claude Code`, `thought_level` for `Antigravity`). Standard Gemini and Claude models on `Antigravity` accept `thought_level`, while models such as `gemini-pro-orchestrator*` advertise no selectable options; omitted default options are valid.
-- **No automatic arbiter.** When the implementation reaches its review limit with changes still requested, the workflow stops for the human, who decides whether to start the arbiter bound in `AGENTS.md`.
+- **No automatic arbiter.** Neither workflow starts an arbiter. When a plan reaches its review limit with changes still requested and `arbiter.plan` is declared, `spartan-plan-review` issues the shipped read-only arbiter handoff for you to start (otherwise, or when a `manual` limit starts next or a lower limit is already exhausted, it blocks the task); when an implementation reaches its review limit, `spartan-implementation-review` blocks the task for you to decide.
 
 ### Account profiles
 
@@ -79,31 +147,37 @@ A run looks for the profile in this order:
 
 Each run shows the profile it uses and where the name came from. It stops when the name is not registered on your machine, or when the rows have different names.
 
-A run keeps the accounts it started with until it ends, even if you change the profile in the meantime. A new run of the same task stops before it starts if the profile or its accounts are not the same.
+A run keeps the accounts it started with until it ends, even if you change the profile in the meantime. For the implementation review, a new run of the same task stops before it starts if the profile or its accounts are not the same; the plan review resolves its accounts afresh on each new run.
 
 The name is only an alias: it holds no account or credential. Anyone who can see your `AGENTS.md` can see the name, including in a public repository or a screenshot. To avoid revealing the name of a company or client, choose an alias that does not identify them.
 
 #### Profile setup and continuity
 
 - **Blank table column.** To use the machine default instead of declaring a name in `AGENTS.md`, leave every cell of the `Account profile` column blank. Mixing blank and filled cells stops the run.
-- **Registry format.** Create `~/.spartan-account-profiles/profiles.json` outside the code repository and operations root. It must be a JSON object with `profiles` (required) and optional `default`, with no duplicate keys at any level (including JSON escape equivalents). Every other top-level key is rejected before any default is applied. Each alias under `profiles` maps exact host names to opaque T3 Code provider instance IDs. Only the active hosts selected by `AGENTS.md` (`Codex` and `Claude Code`, or `Codex` and `Antigravity`) must be mapped on the selected profile before any agent starts, and the two active hosts must map to distinct provider instance IDs; unused hosts are not required. Omitting `default` selects the literal alias `personal`, which must also be registered when selected.
+- **Registry format.** Create `~/.spartan-account-profiles/profiles.json` outside the code repository and operations root. It must be a JSON object with `profiles` (required) and optional `default`, with no duplicate keys at any level (including JSON escape equivalents). Every other top-level key is rejected before any default is applied. Each alias under `profiles` maps exact host names to opaque T3 Code provider instance IDs. Only the active hosts selected by `AGENTS.md` for the workflow you run must be mapped on the selected profile before any agent starts, and the two active hosts must map to distinct provider instance IDs; unused hosts are not required. Omitting `default` selects the literal alias `personal`, which must also be registered when selected.
 
   ```json
   {
-    "default": "sample",
+    "default": "personal",
     "profiles": {
-      "sample": {
-        "Codex": "<codex-id>",
-        "Claude Code": "<claude-id>",
-        "Antigravity": "<antigravity-id>"
+      "personal": {
+        "Codex": "codex",
+        "Claude Code": "claudeAgent",
+        "Antigravity": "antigravity"
+      },
+      "work": {
+        "Codex": "codex_work",
+        "Claude Code": "claudeAgent_work",
+        "Antigravity": "antigravity_work"
       }
     }
   }
   ```
 
+- **Where the IDs come from.** In T3 Code, the first account of each host has `codex`, `claudeAgent` or `antigravity` — the last one when its proposed name is kept. An added account gets an ID from its name, shown in **Add provider → Advanced → Instance ID** (for example `claudeAgent_work`). It can be edited while the account is being added and cannot change later.
 - **Sign-in and reply verification.** Each run checks that each agent thread ran on the selected provider instance ID for its host, and never adopts a reply from a different or unverified provider (including during stop handling or cancellation). Local diagnostics may include provider IDs; keep real IDs out of public repositories. Verifying which sign-in each ID represents in T3 Code is up to the human operator; replacing a sign-in behind an unchanged ID is outside what the workflow can detect.
-- **One profile and host binding per task.** A run resolves the profile and required provider IDs once at entry inside the project queue and keeps that choice until it ends (existing checks on project files such as `AGENTS.md`, refs, limits and restart settings still apply during the run). On first workflow use — an eligible pending review with no existing workflow state or reply files for that task, including after a manual review — the workflow saves an immutable version 2 `.spartan-t3code/NNNN-account-profile.json` under the operations root with the relative task path, alias and `phases.implementation` binding `reviewer.implementation` and `implementer` individually as `{ host, instanceId }`. Existing version 1 records are read unchanged only for the original `Codex` and `Claude Code` roles (verifying path, alias and the ordered `[Codex, Claude Code]` digest) and are never rewritten or inferred for another pairing. Every new run or restart resumption resolves current inputs once and compares them with that record before dispatching an agent or writing to the task or round state. Moving the same alias between sources (`table`, `machine`) while keeping the alias, role hosts and required provider IDs unchanged is allowed between runs or on resumption and shows the new source. Unrelated edits to other profiles or unused hosts also pass.
-- **Run visibility.** The verified entry alias and source for a run are kept in `.spartan-t3code/NNNN-run.json` (keyed by run ID) so run titles, stops, completions and cancellations — including after a crash — report the selected profile and source, or `no profile selected` if cancelled before selection.
+- **One profile and host binding per implementation task.** A run resolves the profile and required provider IDs once at entry inside the project queue and keeps that choice until it ends (existing checks on project files such as `AGENTS.md`, refs, limits and restart settings still apply during the run). For `spartan-implementation-review`, on first workflow use — an eligible pending review with no existing workflow state or reply files for that task, including after a manual review — the workflow saves an immutable `.spartan-t3code/NNNN-account-profile.json` under the operations root with the relative task path, alias and `phases.implementation` binding `reviewer.implementation` and `implementer` individually as `{ host, instanceId }`. Every new run or restart resumption resolves current inputs once and compares them with that record before dispatching an agent or writing to the task or round state. Moving the same alias between sources (`table`, `machine`) while keeping the alias, role hosts and required provider IDs unchanged is allowed between runs or on resumption and shows the new source. Unrelated edits to other profiles or unused hosts also pass. `spartan-plan-review` resolves the profile once at entry and keeps no profile record between runs.
+- **Run visibility.** For `spartan-implementation-review`, the verified entry alias and source for a run are kept in `.spartan-t3code/NNNN-run.json` (keyed by run ID) so run titles, stops, completions and cancellations — including after a crash — report the selected profile and source, or `no profile selected` if cancelled before selection.
 
 ### Where the tasks live
 
@@ -128,33 +202,29 @@ Task files live outside this repository, in the folder set by the local Git sett
 
 ### Installation
 
-1. Copy the code to T3 Code's workflow folder, from the top of this repository:
+1. Copy the code to T3 Code's workflow folder, from the top of this repository. Importing `./spartan-t3code/main.mjs` registers both `spartan-plan-review` and `spartan-implementation-review`:
 
    ```sh
    mkdir -p ~/.t3/workflows
    cp -R src ~/.t3/workflows/spartan-t3code
-   echo 'import "./spartan-t3code/main.mjs";' > ~/.t3/workflows/spartan-implementation-review.mjs
+   echo 'import "./spartan-t3code/main.mjs";' > ~/.t3/workflows/spartan-t3code.mjs
    ```
 
    Use a copy and not a link, so that a change to this repository never reaches a run that is going on. To update, wait until no run is going on, remove the `spartan-t3code` folder and copy it again.
 
 2. Create `~/.spartan-account-profiles/profiles.json` with your profile aliases and provider instance IDs from T3 Code, as shown above.
 
-3. Make a folder named `review-1` for the reviewer's copy, inside a folder of its own. It must be outside the code repository, the operations root and the system's temporary folders. Its contents are replaced before each review.
-
-4. Add two projects to T3 Code. The operations root goes only with the code, because the reviewer must not be able to write to it:
+3. Add the code repository to T3 Code with its operations root tracked. The workflow creates and registers the disposable review copy under `~/.cache/spartan-t3code` automatically before a run's first copy:
 
    ```sh
    t3 project add <code repository> --track <operations root>
-   t3 project add <copies>/review-1
    ```
 
-5. In the code repository, set the local Git settings. A value in your user's Git configuration, or in any other scope, is not read:
+4. In the code repository, set the local Git settings. A value in your user's Git configuration, or in any other scope, is not read:
 
    | Setting | Value |
    | --- | --- |
    | `spartan.opsRoot` | The folder that contains this project's `spartan/tasks/`, as an absolute path. Example on macOS: `/Users/your-username/your-second-brain/my-app`. See [Where the tasks live](#where-the-tasks-live) |
-   | `spartan.t3ReviewCopies` | The folder that contains `review-1`, where the workflow puts a disposable copy of the code for the reviewer, as an absolute path. Use a different folder for each project. Example: `/Users/your-username/review-copies/my-app` |
    | `spartan.t3Command` | Optional. The absolute path of the `t3` command, when the T3 Code server does not find it by name |
 
 ### Start a run
@@ -271,12 +341,13 @@ These are known limits, and none of them stops a run:
 - A frontmatter field `id:` without a value.
 - A limit record or a waiver whose operator or reason is only spaces, and two limit records joined on one line. That line may be read as one record with the wrong limit, so check the limit in the name of the first stage.
 - A change added during a review whose `reviews counted` is lower than the number of reviews already recorded. The reply is still used.
+- A pending review prompt written by hand for the other phase: plan review checks `phase: planning` at entry and states the review phase in its briefs, while implementation review keeps its `task_type` check and brief; neither reads the prompt's wording to find its subject.
 
 One more text stops the run, but late. If you copy the prompt of the pending handoff to another section of the task, the review is recorded, and the correction that follows does not start. The message names the leftover. Remove it, and finish the round by hand from the task file.
 
 ### Stored replies
 
-The reviewer's reply is kept unchanged in `.spartan-t3code/NNNN/HX-NNN-implementation-review.txt` at the operations root. It is stored only after it passed every check, and it is never replaced. A refused reply is kept beside it with `.not-captured` in its name, for you to read. It is never used or counted. A crash while a reply is stored may leave a `.draft-` file in `.spartan-t3code`. Nothing reads it, and you can delete it.
+Each implementation reviewer's reply is kept unchanged in `.spartan-t3code/NNNN/HX-NNN-implementation-review.txt` at the operations root. Each plan reviewer's reply is kept unchanged in `.spartan-t3code/plan/NNNN/HX-NNN-<hash>-limit-<limit>-plan-review.txt`, where `<hash>` is the first 12 hex characters of the SHA-256 hash of the reviewed task text and `<limit>` is the effective review limit for that review. A reply is stored only after it passes every check, and it is never replaced. A refused reply is kept beside it with `.not-captured` in its name, for you to read. It is never used or counted. A crash while a reply is stored may leave a `.draft-` file in `.spartan-t3code`. Nothing reads it, and you can delete it.
 
 ### When a run stops
 
@@ -298,7 +369,7 @@ In the table, "way 1 or 2" is the choice between the two ways above, and "way 2"
 | Code | Why | What to do |
 | --- | --- | --- |
 | `settings` | The input, a local setting or a folder is wrong, a path is not absolute, or "Continue threads after restarts" is on or cannot be read | Correct it, or turn that setting off |
-| `route` | The `## Agent hosts` table is missing or invalid, uses the obsolete `Client context` column, has incomplete or mixed `Account profile` cells, binds an unsupported host or pairing, uses an unrecognized model vendor on `Antigravity`, or pairs two routes from the same vendor | Correct the table |
+| `route` | The `## Agent hosts` table is missing or invalid, has incomplete or mixed `Account profile` cells, binds an unsupported host or pairing, uses an unrecognized model vendor on `Antigravity`, or pairs two routes from the same vendor | Correct the table |
 | `account-profile` | `~/.spartan-account-profiles/profiles.json` is missing, unreadable, malformed, has duplicate keys or has an unsupported top-level key; the selected alias is not registered; an active host (`Codex`, `Claude Code` or `Antigravity`) is missing from that profile; or both active roles share the same provider instance ID | Correct the registry or the selected profile name, then start a new run |
 | `account-profile-changed` | The task is already bound to another alias, different role hosts or different required provider mappings, or `.spartan-t3code/NNNN-account-profile.json` is invalid, has duplicate keys, belongs to another task path or is missing alongside existing workflow state, run metadata or replies | Restore the original alias, host bindings and required mappings before starting a new run, or reconcile and finish the round by hand (way 2) |
 | `task` | The task is not an active implementation task | Check `status` and `task_type`. If the task is blocked, way 2 |
@@ -402,7 +473,7 @@ const result = checkRoute(agentsText, { binding: "reviewer.plan" });
 // { ok: false, reason: "account-profile-mixed", message: "..." }
 ```
 
-The table must have one `Account profile` column. The obsolete `Client context` column is rejected with an instruction to rename or remove it, and a request that passes the obsolete `context` option fails with `context-unsupported`. Every cell of `Account profile` must either repeat the exact same name or all be blank (which returns `accountProfile: null`).
+The table must have one `Account profile` column. Every cell of `Account profile` must either repeat the exact same name or all be blank (which returns `accountProfile: null`).
 
 The check recognizes headings written with `##`, with or without a closing `##`, and ignores fenced and indented code blocks; other ways of writing the heading or the table are a known limitation and may go unnoticed.
 

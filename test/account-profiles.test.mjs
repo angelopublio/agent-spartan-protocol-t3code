@@ -9,11 +9,11 @@ import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
 
-import { createProfileRecord, parseAccountProfiles, readAccountProfiles, readRunProfile } from "../src/account-profiles.mjs";
+import { createProfileRecord, parseAccountProfiles, readAccountProfiles } from "../src/account-profiles.mjs";
 import { sectionText } from "../src/task-file.mjs";
 import { standIns, summaryText } from "./support/agents.mjs";
 import { createServer, loseDisk } from "./support/engine.mjs";
-import { agentsFile, envelope, FREEZE, git, headingsOf, makeProject, TASK_PATH } from "./support/project.mjs";
+import { agentsFile, envelope, FREEZE, headingsOf, makeProject, TASK_PATH } from "./support/project.mjs";
 
 const REVIEW = "HX-004 reviewer.implementation 1 of 3";
 const CORRECT = "HX-004 implementer 1 of 3";
@@ -121,26 +121,6 @@ describe("precedence order, custom profiles and entry-only execution", { concurr
     const run = await server.start(project.input);
     assert.equal(run.status, "completed", run.detail);
     assert.deepEqual([...server.threads.values()].map(({ options }) => options.model.instanceId), ["opaque-codex-55", "opaque-claude-66"]);
-  });
-
-  it("obsolete Git settings cannot select an account when registry lacks the profile or table is blank", async (t) => {
-    const project = await makeProject(t, { agents: agentsFile({ profile: "ghost" }) });
-    await git(project.repository, "config", "--local", "spartan.t3Context", "ghost");
-    await git(project.repository, "config", "--local", "spartan.t3Codex", "legacy-codex");
-    await git(project.repository, "config", "--local", "spartan.t3Claude", "legacy-claude");
-    await git(project.repository, "config", "--local", "spartan.t3AccountProfile", "cobalt");
-    const server = createServer({ agent: standIns({ verdicts: ["APPROVED"] }), profiles: CUSTOM_SINGLE });
-    const run = await server.start(project.input);
-    assert.equal(run.status, "stopped");
-    assert.match(run.detail, /stopped \(account-profile\).+"ghost"/);
-    assert.deepEqual(agentsIn(server.events), []);
-
-    // Even with a blank table column, obsolete spartan.t3AccountProfile is ignored in favor of the machine default.
-    const blank = await makeProject(t, { agents: agentsFile({ profile: "" }) });
-    await git(blank.repository, "config", "--local", "spartan.t3AccountProfile", "cobalt");
-    const runBlank = await createServer({ agent: standIns({ verdicts: ["APPROVED"] }), profiles: CUSTOM_MULTI }).start(blank.input);
-    assert.equal(runBlank.status, "completed", runBlank.detail);
-    assert.deepEqual(runBlank.result.accountProfile, { alias: "amber", source: "machine" });
   });
 
   it("keeps starting instances, title and source across edits during correction and closing without further registry reads", async (t) => {
@@ -281,22 +261,6 @@ describe("rejections at entry without fallback", { concurrency: 4 }, () => {
         agents: `${agentsFile({ profile: "cobalt" }).replace("| reviewer.implementation", "| arbiter.plan | Antigravity | amber | m | high |\n| reviewer.implementation")}`,
         code: "route",
         reason: /more than one account profile/,
-      },
-      {
-        name: "both Account profile and Client context headers",
-        agents: agentsFile({ profile: "cobalt" })
-          .replace("| Effort |", "| Client context | Effort |")
-          .replace("| --- |", "| --- | --- |")
-          .replace(/\| high \|/g, "| cobalt | high |")
-          .replace(/\| medium \|/g, "| cobalt | medium |"),
-        code: "route",
-        reason: /remove the "Client context" column/,
-      },
-      {
-        name: "obsolete Client context header alone",
-        agents: agentsFile({ profile: "cobalt" }).replace("Account profile", "Client context"),
-        code: "route",
-        reason: /rename it to "Account profile"/,
       },
       {
         name: "typo in table does not fall back to machine default",
@@ -719,12 +683,5 @@ describe("cancellation visibility", { concurrency: 4 }, () => {
       assert.equal(run.status, "cancelled");
       assert.match(server.notifications[0].message, /Account profile: amber \(source: machine\)\./);
     }
-  });
-
-  it("reads legacy run metadata carrying source 'project' without failing", async (t) => {
-    const project = await makeProject(t);
-    await mkdir(path.dirname(project.runProfileFile), { recursive: true });
-    await writeFile(project.runProfileFile, `${JSON.stringify({ runId: "run-old", alias: "cobalt", source: "project" })}\n`);
-    assert.deepEqual(await readRunProfile(project.runProfileFile, "run-old"), { alias: "cobalt", source: "project" });
   });
 });

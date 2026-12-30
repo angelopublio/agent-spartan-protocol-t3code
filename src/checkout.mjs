@@ -13,6 +13,7 @@ import { namesIn } from "./replies.mjs";
 const run = promisify(execFile);
 const AT_ONCE = 32;
 const MARKER = "spartan-review-copy";
+const markerText = (projectHash) => `Disposable. Its contents are replaced before each review.\nproject: ${projectHash}\n`;
 const COPY_OPS_ROOT = ".spartan-ops";
 // Settings that change how Git reads the working files. Remotes, hooks and the rest stay behind.
 const KEPT_SETTINGS = ["core.autocrlf", "core.eol", "core.filemode", "core.ignorecase", "core.symlinks", "core.precomposeunicode"];
@@ -38,6 +39,11 @@ export async function gitSetting(folder, name) {
 }
 
 const digest = (value) => createHash("sha256").update(value).digest("hex");
+export const projectHashFromCommonDir = (shared) => digest(shared).slice(0, 12);
+export async function projectHashOf(repository) {
+  const shared = await realFolder(path.resolve(repository, (await git(repository, "rev-parse", "--git-common-dir")).trimEnd()));
+  return projectHashFromCommonDir(shared);
+}
 const records = (output) => output.split("\0").filter(Boolean);
 
 async function mapInBatches(items, change) {
@@ -96,7 +102,7 @@ export async function findNestedRepository(repository) {
 }
 
 /** The original as it is now. The task is kept as text, because one change to it can be allowed. */
-export async function readOriginal({ repository, taskFile, repliesFolder }) {
+export async function readOriginal({ repository, taskFile, repliesFolder, ignoreReplies = [] }) {
   // One entry of the index is `<flag> <mode> <object> <stage>\t<name>`.
   const entries = await git(repository, "ls-files", "--stage", "-v", "-z");
   const names = [...new Set(records(entries).map((entry) => entry.slice(entry.indexOf("\t") + 1)))];
@@ -105,7 +111,7 @@ export async function readOriginal({ repository, taskFile, repliesFolder }) {
     filesState(repository, names),
     listUntracked(repository).then((names) => filesState(repository, names)),
     readFile(taskFile, "utf8"),
-    namesIn(repliesFolder).then((names) => filesState(repliesFolder, names)),
+    namesIn(repliesFolder).then((names) => filesState(repliesFolder, names.filter((name) => !ignoreReplies.includes(name)))),
   ]);
   return { head, refs, index: digest(entries), tracked, untracked, task, replies };
 }
@@ -143,10 +149,11 @@ export async function changedInCopy(repository, copy, turned) {
  * worktree record, no remote, no hook, and no link that leads back. Returns the files under review
  * that are not as in the original for that reason: links, by name, with where they lead now.
  */
-export async function makeCopy({ repository, copy, taskFile, taskPath }) {
+export async function makeCopy({ repository, copy, projectHash = null, taskFile, taskPath }) {
+  const hash = projectHash ?? (await projectHashOf(repository));
   const gitFolder = path.join(copy, ".git");
-  await emptyCopy(copy, gitFolder);
-  await writeFile(path.join(gitFolder, MARKER), "Disposable. Its contents are replaced before each review.\n");
+  await emptyCopy(copy, gitFolder, hash);
+  await writeFile(path.join(gitFolder, MARKER), markerText(hash));
   const format = (await git(repository, "rev-parse", "--show-object-format")).trim();
   await git(copy, "init", "--quiet", "--template=", `--object-format=${format}`);
   const copiedOps = path.join(copy, await findFreeName(repository));
@@ -186,12 +193,48 @@ async function readKeptSettings(repository) {
   return Object.fromEntries(all.filter(([name, value]) => KEPT_SETTINGS.includes(name) && value !== undefined));
 }
 
-// Only a folder that is empty or that an earlier review made is ever cleared.
-async function emptyCopy(copy, gitFolder) {
+const lstatIfPresent = (target) => lstat(target).catch((error) => (error.code === "ENOENT" ? null : Promise.reject(error)));
+
+/**
+ * Throws when `copy` is a symbolic link, is not a folder, or is non-empty without a regular
+ * `.git/spartan-review-copy` marker proving ownership by `projectHash`. Repairs nothing.
+ */
+export async function checkCopyFolder(copy, projectHash) {
+  const stat = await lstatIfPresent(copy);
+  if (!stat) return;
+  if (stat.isSymbolicLink()) throw new Error(`${copy} is a symbolic link and cannot be used as a review copy.`);
+  if (!stat.isDirectory()) throw new Error(`${copy} is not a folder.`);
   const names = await namesIn(copy);
-  const ours = (await namesIn(gitFolder)).includes(MARKER);
-  if (names.length > 0 && !ours) throw new Error(`${copy} is not empty and was not made by a review.`);
-  await mkdir(gitFolder, { recursive: true });
+  if (names.length === 0) return;
+  if (typeof projectHash !== "string" || projectHash === "") throw new Error(`Expected a project hash to verify ${copy}.`);
+
+  const gitFolder = path.join(copy, ".git");
+  const gitStat = await lstatIfPresent(gitFolder);
+  if (!gitStat) throw new Error(`${copy} is not empty and was not made by a review.`);
+  if (gitStat.isSymbolicLink()) throw new Error(`${gitFolder} is a symbolic link and cannot be cleared as a review copy.`);
+  if (!gitStat.isDirectory()) throw new Error(`${copy} is not empty and was not made by a review.`);
+
+  const marker = path.join(gitFolder, MARKER);
+  const markerStat = await lstatIfPresent(marker);
+  if (!markerStat) throw new Error(`${copy} is not empty and was not made by a review.`);
+  if (markerStat.isSymbolicLink()) throw new Error(`${marker} is a symbolic link and cannot prove ownership of the review copy.`);
+  if (!markerStat.isFile()) throw new Error(`${marker} is not a regular file.`);
+  if ((await readFile(marker, "utf8")) !== markerText(projectHash)) {
+    throw new Error(`${copy} belongs to another project or has an invalid review-copy marker.`);
+  }
+}
+
+// Only a folder that is empty or that an earlier review of this project made is ever cleared.
+async function emptyCopy(copy, gitFolder, projectHash) {
+  await checkCopyFolder(copy, projectHash);
+  const stat = await lstatIfPresent(copy);
+  if (!stat) await mkdir(copy, { recursive: true });
+  await checkCopyFolder(copy, projectHash);
+  const names = await namesIn(copy);
+  if (names.length === 0) {
+    await mkdir(gitFolder);
+    return;
+  }
   for (const name of names) if (name !== ".git") await rm(path.join(copy, name), { recursive: true, force: true });
   for (const name of await namesIn(gitFolder)) {
     if (name !== MARKER) await rm(path.join(gitFolder, name), { recursive: true, force: true });
@@ -306,15 +349,20 @@ async function findPlace(file) {
   return place;
 }
 
+/** The path of the copied task file inside `copy`. */
+export async function copiedTaskFile(copy, taskPath) {
+  const opsRoot = (await git(copy, "config", "spartan.opsRoot")).trimEnd();
+  return path.join(opsRoot, taskPath);
+}
+
 /** Why `copy` cannot hold a reviewer's copy, or null. All folders are real paths. */
-export function findCopyProblem(copy, { repository, opsRoot, temporaryFolders }) {
+export function findCopyProblem(copy, { repository, opsRoot }) {
   const within = (folder) => copy === folder || copy.startsWith(`${folder}/`);
   const around = (folder) => folder.startsWith(`${copy}/`);
   for (const folder of [repository, opsRoot]) {
     if (within(folder) || around(folder)) return `${copy} must be outside the code repository and the operations root.`;
   }
-  const temporary = temporaryFolders.find(within);
-  return temporary ? `${copy} must be outside the temporary folder ${temporary}, which the reviewer may write to.` : null;
+  return null;
 }
 
 export const realFolder = async (folder) => {

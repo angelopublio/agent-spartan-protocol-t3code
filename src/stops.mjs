@@ -38,15 +38,40 @@ const NEXT_STEPS = {
   unexpected: `Read the run's steps in T3 Code, the task file and the code. ${WAYS}`,
 };
 
+export const PLAN_CHECK_OLD =
+  "Check in T3 Code that the old conversation has ended before starting a new run, because this workflow does not confirm it.";
+const PLAN_RESTART = `${PLAN_CHECK_OLD} A new run reuses any stored reply for the same task text and effective limit, and makes an unfinished correction again from the beginning.`;
+const PLAN_LIMIT_BASE =
+  "For more plan reviews, reconcile the task by hand first (record the limit change, clear any block and issue a pending plan review handoff if needed), and only then start a new run with the higher limit as `confirmedLimit`.";
+const PLAN_ARBITER_STEP = `Start the arbiter handoff in the task file, or decide how the task goes on. ${PLAN_LIMIT_BASE}`;
+
+const PLAN_NEXT_STEPS = {
+  task: "Check the task's `status`, `phase` and `task_type`. Only an active planning task with `phase: planning` is conducted. If the task is blocked, decide, clear the block and issue the next handoff by hand.",
+  confirmation: "If the latest plan limit in the task is yours, start a new run with it as `confirmedLimit`.",
+  "limit-reached": `Decide how the task goes on. ${PLAN_LIMIT_BASE}`,
+  blocked: "Read what blocks the task in its file and decide. Then clear the block and issue the next handoff by hand.",
+  "task-changed": "Restore the text of the task that was reviewed, or adopt the stored reply by hand.",
+  "reply-refused": `Read the reply kept as \`.not-captured\`, if there is one. ${PLAN_RESTART}`,
+  "original-changed": `Look at what changed in the original, and undo or keep it. ${PLAN_RESTART}`,
+  "copy-changed": `Read the agent's thread and any kept reply, and check why a file under review changed in the copy. ${PLAN_RESTART}`,
+  unfinished: `Read the planner's thread and the task file. ${PLAN_RESTART} Or finish the round by hand.`,
+  request: `Read the request in the agent's thread. It was not answered. Allow what it needs in advance, or do that part yourself. ${PLAN_RESTART}`,
+  mode: `Check the thread's provider, permission mode and model in T3 Code, and that Auto is available. ${PLAN_RESTART}`,
+  "second-try": `Read both threads of the step and check what each one changed. ${PLAN_RESTART}`,
+  "agent-failed": `Read the agent's thread, and wait until its cause is gone, such as a usage limit. ${PLAN_RESTART}`,
+  interrupted: `Read the old conversation and check the task file. ${PLAN_RESTART}`,
+  unexpected: `Read the run's steps in T3 Code, the task file and the repository. ${PLAN_RESTART}`,
+};
+
 // The same code when T3 Code will never show what is missing, so that no new run can go on.
 const BY_HAND =
   "No new run can go on with this round, because T3 Code will never show what is missing. Check in T3 Code that no agent is at work, finish the round by hand from the task file, and move the kept state file away. See \"When T3 Code goes down\" in the README.";
 
 export const STOP_CODES = Object.keys(NEXT_STEPS);
 
-export function stop(code, reason, { handoff = null } = {}) {
+export function stop(code, reason, { handoff = null, arbiter = false } = {}) {
   if (!NEXT_STEPS[code]) throw new Error(`"${code}" is not a reason to stop.`);
-  return { stop: { code, reason, handoff } };
+  return { stop: { code, reason, handoff, ...(arbiter ? { arbiter: true } : {}) } };
 }
 
 /** Adds to a stop what was done after it, such as how the task was left. */
@@ -56,13 +81,14 @@ export const addNotes = ({ stop: stopped }, ...notes) => ({ stop: { ...stopped, 
  * What the human reads: the task, the handoff, the reason, how things were left and the next step.
  * `command` starts again after T3 Code interrupted an agent. With `byHand`, no new run can go on.
  */
-export function stopMessage(task, { code, reason, handoff, notes = [], command = null, byHand = false, profile = null }) {
+export function stopMessage(task, { code, reason, handoff, notes = [], command = null, byHand = false, profile = null, phase = "implementation", arbiter = false }) {
   const about = handoff ? `Task ${task}, ${handoff}` : `Task ${task}`;
   // T3 Code cuts the text of a run at 2,000 characters, and the next step must survive the cut.
   const cut = (text, length) => (text.length > length ? `${text.slice(0, length)}…` : text);
   const said = `${about}: stopped (${code}). ${cut(reason, 850)}`;
   const profileLine = profile ? cut(formatProfileNote(profile), 200) : "";
-  const next = `Next step: ${byHand ? BY_HAND : `${NEXT_STEPS[code]}${command ? ` Command: ${command}` : ""}`}`;
+  const step = (phase === "plan" ? (code === "limit-reached" && arbiter ? PLAN_ARBITER_STEP : PLAN_NEXT_STEPS[code]) : null) ?? NEXT_STEPS[code];
+  const next = `Next step: ${byHand ? BY_HAND : `${step}${command ? ` Command: ${command}` : ""}`}`;
   const used = said.length + next.length + (profileLine ? profileLine.length + 1 : 0);
   const room = Math.max(0, Math.min(500, 1990 - used));
   return [said, profileLine, cut(notes.join(" "), room), next].filter(Boolean).join(" ");

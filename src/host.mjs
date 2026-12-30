@@ -2,7 +2,6 @@
 // asynchronous, because this code runs inside the T3 Code server that answers the `t3` command.
 
 import { execFile } from "node:child_process";
-import { realpath } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
@@ -27,18 +26,16 @@ export function createHost() {
     now: () => Date.now(),
     restartSetting: () => readRestartSetting({ home: process.env.T3CODE_HOME?.trim() || path.join(os.homedir(), ".t3"), pid: process.pid }),
     accountProfiles: () => readAccountProfiles(path.join(os.homedir(), ".spartan-account-profiles", "profiles.json")),
+    reviewCopiesFolder: () => path.join(os.homedir(), ".cache", "spartan-t3code"),
+    addProject: async (command, folder, title, { timeout = 60_000 } = {}) => {
+      await run(command, ["project", "add", folder, "--title", title], { maxBuffer: 64 * 1024 * 1024, timeout: Math.max(1, Math.ceil(timeout)) });
+    },
     showRun: (command, runId, { timeout } = {}) => t3(command, ["workflow", "show", runId, "--json"], timeout),
     showThread: (command, threadId, { timeout } = {}) => t3(command, ["thread", "show", threadId, "--json", "--messages", "20"], timeout),
     settleThread: (command, threadId, { timeout } = {}) => t3(command, ["thread", "settle", threadId, "--json"], timeout),
     agentProcesses: (request) => agentProcesses({ ...request, serverPid: process.pid }),
     findSurvivor: (request) => findSurvivor(request),
     replaceFile,
-
-    /** The folders that a sandboxed Codex may write to besides its project. */
-    async temporaryFolders() {
-      const folders = [os.tmpdir(), process.env.TMPDIR, "/tmp"].filter(Boolean);
-      return [...new Set(await Promise.all(folders.map((folder) => realpath(folder).catch(() => folder))))];
-    },
 
     async notify(title, message) {
       if (process.platform === "darwin") await run("osascript", ["-e", NOTIFY, title, message], { timeout: 20_000 });

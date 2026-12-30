@@ -2,8 +2,8 @@
 // implementation review workflow.
 
 const ANTIGRAVITY_VENDORS = [
-  [/^gemini-[a-z0-9]/i, "Google"],
-  [/^claude-[a-z0-9]/i, "Anthropic"],
+  [/^gemini-[a-z0-9]/i, "Google", "Gemini (gemini-*)"],
+  [/^claude-[a-z0-9]/i, "Anthropic", "Claude (claude-*)"],
 ];
 
 /** Small host descriptors for the enabled hosts only. */
@@ -35,11 +35,33 @@ export const HOSTS = Object.freeze({
   }),
 });
 
-/** Allowed active (reviewer, implementer) host pairings, separate from host descriptions. */
+/** Allowed active (reviewer, implementer) host pairings for the implementation review workflow. */
 export const ACTIVE_PAIRS = Object.freeze([
   Object.freeze({ "reviewer.implementation": "Codex", implementer: "Claude Code" }),
   Object.freeze({ "reviewer.implementation": "Codex", implementer: "Antigravity" }),
 ]);
+
+/** Allowed active (reviewer, planner) host pairings for the plan review workflow. */
+export const PLAN_PAIRS = Object.freeze([
+  Object.freeze({ "reviewer.plan": "Antigravity", planner: "Claude Code" }),
+]);
+
+const PHASE_ROLES = Object.freeze({
+  implementation: Object.freeze({
+    reviewerBinding: "reviewer.implementation",
+    producerBinding: "implementer",
+    reviewLabel: "implementation review",
+    producerLabel: "implementation",
+    pairs: ACTIVE_PAIRS,
+  }),
+  plan: Object.freeze({
+    reviewerBinding: "reviewer.plan",
+    producerBinding: "planner",
+    reviewLabel: "plan review",
+    producerLabel: "planning",
+    pairs: PLAN_PAIRS,
+  }),
+});
 
 /** Returns the descriptor for an enabled host, or null. */
 export const hostDescriptor = (host) => (Object.hasOwn(HOSTS, host) ? HOSTS[host] : null);
@@ -64,68 +86,83 @@ export function formatInvocation(invocation) {
 
 const joinChoices = (choices) => (choices.length === 1 ? choices[0] : `${choices.slice(0, -1).join(", ")} or ${choices.at(-1)}`);
 
-const describePairs = (pairs) =>
-  pairs.map((pair) => `${pair["reviewer.implementation"]} reviewing ${pair.implementer}`).join(", or ");
+const describePairs = (pairs, reviewerBinding, producerBinding) =>
+  pairs.map((pair) => `${pair[reviewerBinding]} reviewing ${pair[producerBinding]}`).join(", or ");
 
 /**
- * Validates the active reviewer and implementer routes against the allowed pairings and vendor
- * independence rules. Returns `{ ok: true, reviewer, implementer }` with resolved `vendor`, or
+ * Validates the active reviewer and producer routes for `phase` against the allowed pairings and
+ * vendor independence rules. Returns `{ ok: true, reviewer, producer }` with resolved `vendor`, or
  * `{ ok: false, reason }` naming the affected binding, host, reason and supported choice.
  */
-export function checkActiveRoutes({ reviewer, implementer }, allowedPairs = ACTIVE_PAIRS) {
-  const reviewerHosts = [...new Set(allowedPairs.map((pair) => pair["reviewer.implementation"]))];
+export function checkPhaseRoutes(phase, { reviewer, producer }, allowedPairs = null) {
+  const config = PHASE_ROLES[phase];
+  const { reviewerBinding, producerBinding, reviewLabel, producerLabel } = config;
+  const pairs = allowedPairs ?? config.pairs;
+
+  const reviewerHosts = [...new Set(pairs.map((pair) => pair[reviewerBinding]))];
   if (!reviewerHosts.includes(reviewer.host)) {
     return {
       ok: false,
-      reason: `"reviewer.implementation" is bound to ${reviewer.host}, which is not supported for implementation review; only ${joinChoices(reviewerHosts)} is supported.`,
+      reason: `"${reviewerBinding}" is bound to ${reviewer.host}, which is not supported for ${reviewLabel}; only ${joinChoices(reviewerHosts)} is supported.`,
     };
   }
 
-  const implementerHosts = [...new Set(allowedPairs.map((pair) => pair.implementer))];
-  if (!implementerHosts.includes(implementer.host)) {
+  const producerHosts = [...new Set(pairs.map((pair) => pair[producerBinding]))];
+  if (!producerHosts.includes(producer.host)) {
     return {
       ok: false,
-      reason: `"implementer" is bound to ${implementer.host}, which is not supported for implementation; only ${joinChoices(implementerHosts)} is supported.`,
+      reason: `"${producerBinding}" is bound to ${producer.host}, which is not supported for ${producerLabel}; only ${joinChoices(producerHosts)} is supported.`,
     };
   }
 
-  if (!allowedPairs.some((pair) => pair["reviewer.implementation"] === reviewer.host && pair.implementer === implementer.host)) {
+  if (!pairs.some((pair) => pair[reviewerBinding] === reviewer.host && pair[producerBinding] === producer.host)) {
     return {
       ok: false,
-      reason: `The pairing of "reviewer.implementation" (${reviewer.host}) and "implementer" (${implementer.host}) is not supported; supported choices: ${describePairs(allowedPairs)}.`,
+      reason: `The pairing of "${reviewerBinding}" (${reviewer.host}) and "${producerBinding}" (${producer.host}) is not supported; supported choices: ${describePairs(pairs, reviewerBinding, producerBinding)}.`,
     };
   }
 
-  const reviewerVendor = resolveVendor(reviewer.host, reviewer.model);
-  if (!reviewerVendor) {
-    return {
-      ok: false,
-      reason: `"reviewer.implementation" is bound to ${reviewer.host} with model "${reviewer.model}", whose vendor cannot be resolved; use a recognized model or ${joinChoices(reviewerHosts)}.`,
-    };
+  const vendors = [];
+  for (const [binding, route, other, allowedHosts, switchHint] of [
+    [reviewerBinding, reviewer, producer, reviewerHosts, ""],
+    [producerBinding, producer, reviewer, producerHosts, ", or switch implementer to Claude Code"],
+  ]) {
+    const vendor = resolveVendor(route.host, route.model);
+    if (!vendor) {
+      const otherVendor = resolveVendor(other.host, other.model);
+      const agyModels = ANTIGRAVITY_VENDORS.filter(([, v]) => v !== otherVendor).map(([, , label]) => label);
+      const choice =
+        route.host === "Antigravity"
+          ? `use a ${joinChoices(agyModels)} model on Antigravity${switchHint}`
+          : `use a recognized model or ${joinChoices(allowedHosts)}`;
+      return {
+        ok: false,
+        reason: `"${binding}" is bound to ${route.host} with model "${route.model}", whose vendor cannot be resolved; ${choice}.`,
+      };
+    }
+    vendors.push(vendor);
   }
+  const [reviewerVendor, producerVendor] = vendors;
 
-  const implementerVendor = resolveVendor(implementer.host, implementer.model);
-  if (!implementerVendor) {
-    const choice =
-      implementer.host === "Antigravity"
-        ? "use a Gemini (gemini-*) or Claude (claude-*) model on Antigravity, or switch implementer to Claude Code"
-        : `use a recognized model or ${joinChoices(implementerHosts)}`;
+  if (reviewerVendor === producerVendor) {
     return {
       ok: false,
-      reason: `"implementer" is bound to ${implementer.host} with model "${implementer.model}", whose vendor cannot be resolved; ${choice}.`,
-    };
-  }
-
-  if (reviewerVendor === implementerVendor) {
-    return {
-      ok: false,
-      reason: `"reviewer.implementation" (${reviewer.host}, model "${reviewer.model}") and "implementer" (${implementer.host}, model "${implementer.model}") share vendor ${reviewerVendor}; same-vendor implementation review is not supported. Supported choices: ${describePairs(allowedPairs)} with different model vendors.`,
+      reason: `"${reviewerBinding}" (${reviewer.host}, model "${reviewer.model}") and "${producerBinding}" (${producer.host}, model "${producer.model}") share vendor ${reviewerVendor}; same-vendor ${reviewLabel} is not supported. Supported choices: ${describePairs(pairs, reviewerBinding, producerBinding)} with different model vendors.`,
     };
   }
 
   return {
     ok: true,
     reviewer: { ...reviewer, vendor: reviewerVendor },
-    implementer: { ...implementer, vendor: implementerVendor },
+    producer: { ...producer, vendor: producerVendor },
   };
+}
+
+/**
+ * Validates the active implementation reviewer and implementer routes against the allowed pairings
+ * and vendor independence rules.
+ */
+export function checkActiveRoutes({ reviewer, implementer }, allowedPairs = ACTIVE_PAIRS) {
+  const checked = checkPhaseRoutes("implementation", { reviewer, producer: implementer }, allowedPairs);
+  return checked.ok ? { ok: true, reviewer: checked.reviewer, implementer: checked.producer } : checked;
 }

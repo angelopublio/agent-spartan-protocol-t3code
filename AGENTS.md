@@ -46,7 +46,7 @@ In a task's `## Review`, each review and each arbitration of a plan is one headi
 
 `n` starts at 1 in each phase and has no gaps, and the section has no other `###` heading. Compaction may shorten the text below a heading, but never removes, merges or rewords the heading. The [README](README.md#review-entries) has the details and the form of a limit record.
 
-When the implementation review workflow started your round, it writes these entries itself. Edit the task file only if the round's prompt says so.
+When a review workflow started your round, it writes these entries itself. Edit the task file only if the round's prompt says so.
 
 ## Tests
 

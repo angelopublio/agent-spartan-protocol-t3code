@@ -8,13 +8,12 @@ import path from "node:path";
 import { after, before, describe, it } from "node:test";
 
 import { prepare } from "../src/work.mjs";
-import { git, makeProject } from "./support/project.mjs";
+import { git, makeProject, testCopiesRoot } from "./support/project.mjs";
 
-const HOST = { temporaryFolders: async () => [] };
+const HOST = { reviewCopiesFolder: testCopiesRoot };
 // Each key, what `prepare` makes of its value, and what a run says without it.
 const KEYS = {
   opsRoot: { path: true, read: ({ taskFile }, { opsRoot }) => taskFile.startsWith(`${opsRoot}/`) },
-  t3ReviewCopies: { path: true, read: ({ copy }, project) => copy === project.copy },
   t3Command: { path: true, optional: true, read: ({ command }) => command === "/opt/t3" },
 };
 
@@ -95,15 +94,21 @@ describe("each spartan.* setting", () => {
     assert.match((await prepare(made.input, HOST)).stop?.reason ?? "it was taken", /spartan\.opsRoot` is not set/);
   });
 
-  it("obsolete spartan.t3Context, spartan.t3Codex, spartan.t3Claude and spartan.t3AccountProfile are ignored by prepare", async (t) => {
-    const made = await makeProject(t);
-    await git(made.repository, "config", "--local", "spartan.t3Context", "legacy");
-    await git(made.repository, "config", "--local", "spartan.t3Codex", "legacy-codex");
-    await git(made.repository, "config", "--local", "spartan.t3Claude", "legacy-claude");
-    await git(made.repository, "config", "--local", "spartan.t3AccountProfile", "legacy-profile");
-    const setup = await prepare(made.input, HOST);
-    assert.equal(setup.stop, undefined);
-    assert.equal("context" in setup, false);
-    assert.equal("instances" in setup, false);
+  it("creates one copy folder per project: worktrees share it and two checkouts with the same name do not", async (t) => {
+    const [first, second] = [await makeProject(t), await makeProject(t)];
+    const tree = path.join(first.folder, "tree");
+    await git(first.repository, "worktree", "add", "-q", tree);
+    const parent = await testCopiesRoot();
+
+    const s1 = await prepare(first.input, HOST);
+    const sTree = await prepare({ ...first.input, repository: tree }, HOST);
+    const s2 = await prepare(second.input, HOST);
+    assert.equal(s1.copy, first.copy);
+    assert.equal(path.dirname(s1.copy), parent);
+    assert.match(path.basename(s1.copy), /^code-[0-9a-f]{12}$/);
+    assert.equal(sTree.copy, s1.copy, "worktree shares the main checkout's copy folder");
+    assert.equal(sTree.projectName, "code");
+    assert.notEqual(s2.copy, s1.copy, "two projects with the same basename get distinct folders");
+    assert.match(path.basename(s2.copy), /^code-[0-9a-f]{12}$/);
   });
 });

@@ -1,13 +1,13 @@
 // Integration coverage for Codex + Antigravity and Codex + Claude Code host selection,
-// version 1 compatibility, changed host/provider bindings, partial corrections, wrong-provider
+// changed host/provider bindings, partial corrections, wrong-provider
 // replies, session loss, cancellation and crash recovery.
 
 import assert from "node:assert/strict";
-import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { describe, it } from "node:test";
 
-import { parseAccountProfiles, profileDigest } from "../src/account-profiles.mjs";
+import { parseAccountProfiles } from "../src/account-profiles.mjs";
 import { sectionText } from "../src/task-file.mjs";
 import { setFields, standIns, summaryText } from "./support/agents.mjs";
 import { createServer, loseDisk } from "./support/engine.mjs";
@@ -213,36 +213,7 @@ describe("Codex + Antigravity workflow end to end", { concurrency: 4 }, () => {
   });
 });
 
-describe("version 1 compatibility and version 2 binding protection", { concurrency: 4 }, () => {
-  it("keeps reading version 1 records unchanged for Codex + Claude Code and refuses host switches", async (t) => {
-    const project = await makeProject(t, { agents: agentsFile({ profile: "cobalt" }) });
-    const v1Text = `${JSON.stringify({
-      version: 1,
-      taskPath: TASK_PATH,
-      alias: "cobalt",
-      digest: profileDigest({ Codex: "codex-1", "Claude Code": "claude-1" }),
-    })}\n`;
-    await mkdir(path.dirname(project.profileFile), { recursive: true });
-    await writeFile(project.profileFile, v1Text);
-
-    // Switching AGENTS.md to Antigravity on a v1 task stops without modifying anything.
-    await writeFile(path.join(project.repository, "AGENTS.md"), agyAgents());
-    const before = await snapshot(project);
-    const refusedServer = createServer({ agent: standIns({ verdicts: ["APPROVED"] }), profiles: BOTH_PROFILES });
-    const refused = await refusedServer.start(project.input);
-    assert.equal(refused.status, "stopped");
-    assert.match(refused.detail, /stopped \(account-profile-changed\).+version 1/);
-    assert.deepEqual(agentsIn(refusedServer.events), []);
-    assert.deepEqual(await snapshot(project), before);
-
-    // Restoring Codex + Claude Code completes and leaves the v1 record byte-for-byte unchanged.
-    await writeFile(path.join(project.repository, "AGENTS.md"), agentsFile({ profile: "cobalt" }));
-    const server = createServer({ agent: standIns({ verdicts: ["CHANGES_REQUESTED", "APPROVED"] }), profiles: BOTH_PROFILES });
-    const run = await server.start(project.input);
-    assert.equal(run.status, "completed", run.detail);
-    assert.equal(await readFile(project.profileFile, "utf8"), v1Text);
-  });
-
+describe("version 2 binding protection", { concurrency: 4 }, () => {
   it("refuses implementer host switch mid-task (with no pending handoff) and remapped Antigravity ID, then resumes when restored", async (t) => {
     const project = await makeProject(t, { agents: agyAgents() });
     let registry = structuredClone(BOTH_PROFILES);
@@ -540,60 +511,27 @@ describe("Antigravity partial corrections, monitoring, wrong-provider replies, s
     assert.match(sectionText(await project.readTask(), "Work Completed"), /Antigravity through T3 Code, gemini-4-neon, high effort, vendor Google/);
   });
 
-  it("recovers bound Antigravity host and instance after session loss on cancellation, and keeps v1 Claude fail-closed", async (t) => {
+  it("recovers bound Antigravity host and instance after session loss on cancellation", async (t) => {
     // v2 Antigravity: crash right before cancellation during correction so `sessions` map is empty in onEnd.
-    {
-      const project = await makeProject(t, { agents: agyAgents() });
-      const seenHosts = [];
-      const server = createServer({
-        agent: standIns({ verdicts: ["CHANGES_REQUESTED", "APPROVED"] }),
-        profiles: AGY_ONLY_PROFILES,
-      });
-      const origFind = server.host.findSurvivor;
-      server.host.findSurvivor = (req) => {
-        seenHosts.push(req.host);
-        return origFind(req);
-      };
-      server.beforeReturn = () => server.cancelAll("Not now.");
-      server.crashAt(`agent ${CORRECT}: corrected`);
+    const project = await makeProject(t, { agents: agyAgents() });
+    const seenHosts = [];
+    const server = createServer({
+      agent: standIns({ verdicts: ["CHANGES_REQUESTED", "APPROVED"] }),
+      profiles: AGY_ONLY_PROFILES,
+    });
+    const origFind = server.host.findSurvivor;
+    server.host.findSurvivor = (req) => {
+      seenHosts.push(req.host);
+      return origFind(req);
+    };
+    server.beforeReturn = () => server.cancelAll("Not now.");
+    server.crashAt(`agent ${CORRECT}: corrected`);
 
-      const run = await server.start(project.input);
-      assert.equal(run.status, "cancelled");
-      assert.ok(seenHosts.length > 0 && seenHosts.every((h) => h === "Antigravity"), `expected Antigravity in findSurvivor, saw ${JSON.stringify(seenHosts)}`);
-      assert.match(server.notifications[0].message, /Account profile: cobalt \(source: table\)\./);
-      assert.match(sectionText(await project.readTask(), "Blockers"), /^- Stopped by the workflow in the corrections of HX-004 \(cancelled\):/);
-    }
-
-    // v1 Claude Code: session loss on cancellation passes host "Claude Code" and never adopts an unsaved reply.
-    {
-      const project = await makeProject(t, { agents: agentsFile({ profile: "cobalt" }) });
-      const v1Text = `${JSON.stringify({
-        version: 1,
-        taskPath: TASK_PATH,
-        alias: "cobalt",
-        digest: profileDigest({ Codex: "codex-1", "Claude Code": "claude-1" }),
-      })}\n`;
-      await mkdir(path.dirname(project.profileFile), { recursive: true });
-      await writeFile(project.profileFile, v1Text);
-
-      const seenHosts = [];
-      const server = createServer({
-        agent: standIns({ verdicts: ["CHANGES_REQUESTED", "APPROVED"] }),
-        profiles: BOTH_PROFILES,
-      });
-      const origFind = server.host.findSurvivor;
-      server.host.findSurvivor = (req) => {
-        seenHosts.push(req.host);
-        return origFind(req);
-      };
-      server.beforeReturn = () => server.cancelAll("Not now.");
-      server.crashAt(`agent ${CORRECT}: corrected`);
-
-      const run = await server.start(project.input);
-      assert.equal(run.status, "cancelled");
-      assert.ok(seenHosts.length > 0 && seenHosts.every((h) => h === "Claude Code"), `expected Claude Code in findSurvivor, saw ${JSON.stringify(seenHosts)}`);
-      assert.equal(await readFile(project.profileFile, "utf8"), v1Text, "v1 record stayed unchanged");
-    }
+    const run = await server.start(project.input);
+    assert.equal(run.status, "cancelled");
+    assert.ok(seenHosts.length > 0 && seenHosts.every((h) => h === "Antigravity"), `expected Antigravity in findSurvivor, saw ${JSON.stringify(seenHosts)}`);
+    assert.match(server.notifications[0].message, /Account profile: cobalt \(source: table\)\./);
+    assert.match(sectionText(await project.readTask(), "Blockers"), /^- Stopped by the workflow in the corrections of HX-004 \(cancelled\):/);
   });
 
   it("handles crash during Antigravity correction with surviving process and recovers cleanly on the next run", async (t) => {

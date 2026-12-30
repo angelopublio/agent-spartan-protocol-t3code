@@ -16,16 +16,19 @@ export const isHandoffId = (value) => new RegExp(`^${HANDOFF}$`).test(value ?? "
 export const handoffNumber = (id) => Number(id.slice(3));
 export const nextHandoffId = (id) => `HX-${String(handoffNumber(id) + 1).padStart(3, "0")}`;
 
-/** The heading that records one implementation review. A BLOCKED review is not counted. */
-export function reviewHeading({ number, limit, handoff, verdict }) {
+const phaseLabel = (phase) => (phase === "plan" ? "Plan" : "Implementation");
+
+/** The heading that records one review of `phase`. A BLOCKED review is not counted. */
+export function reviewHeading({ phase = "implementation", number, limit, handoff, verdict }) {
+  const label = phaseLabel(phase);
   return verdict === "BLOCKED"
-    ? `### Implementation review not counted, ${handoff}: BLOCKED`
-    : `### Implementation review ${number} of ${limit}, ${handoff}: ${verdict}`;
+    ? `### ${label} review not counted, ${handoff}: BLOCKED`
+    : `### ${label} review ${number} of ${limit}, ${handoff}: ${verdict}`;
 }
 
 /** The record that freezes the limit of a phase that has none yet. */
-export const firstLimitRecord = (limit) =>
-  `- Implementation review limit: ${limit} (source: project \`AGENTS.md\`, \`Review cycles: ${limit}\`, policy: review-v1)`;
+export const firstLimitRecord = (limit, phase = "implementation") =>
+  `- ${phaseLabel(phase)} review limit: ${limit} (source: project \`AGENTS.md\`, \`Review cycles: ${limit}\`, policy: review-v1)`;
 
 // The sections that the protocol asks for and that the workflow reads or writes. `Next Handoff` may
 // be left out when no handoff is pending.
@@ -144,7 +147,7 @@ export function parseTask(text) {
     prompts: lines.flatMap((line, i) => ((i >= review.start && i < review.end) || isIndented(line) ? [] : (readPrompt(lines, i) ?? []))),
     problems,
   };
-  problems.push(...findLimitConflicts(task));
+  problems.push(...findLimitConflicts(task, null, "plan"), ...findLimitConflicts(task, null, "implementation"));
   return task;
 }
 
@@ -263,15 +266,15 @@ function readLimit(rest, first) {
 }
 
 /**
- * Where the implementation limits contradict each other or the reviews already recorded. A change
+ * Where the limits of `phase` contradict each other or the reviews already recorded. A change
  * follows from the limit before it, and never reaches a review that is already counted. `cycles` is
  * the limit when the task records none; without it, only the records are compared.
  */
-export function findLimitConflicts(task, cycles = null) {
+export function findLimitConflicts(task, cycles = null, phase = "implementation") {
   const problems = [];
-  const total = countReviews(task);
+  const total = countReviews(task, phase);
   let [previous, counted] = [cycles, 0];
-  for (const record of task.limits.filter(({ phase }) => phase === "implementation")) {
+  for (const record of task.limits.filter((one) => one.phase === phase)) {
     if (record.previous !== undefined) {
       const say = (what) => problems.push(`"${record.raw}" ${what}`);
       if (previous !== null && record.previous !== previous) say(`changes the limit from ${record.previous}, and the limit before it is ${previous}.`);
@@ -282,9 +285,9 @@ export function findLimitConflicts(task, cycles = null) {
     }
     previous = record.limit;
   }
-  for (const { heading, kind, phase, number, limit } of task.entries) {
-    if (kind !== "review" || phase !== "implementation") continue;
-    const applied = limitOfReview(task, cycles, number);
+  for (const { heading, kind, phase: entryPhase, number, limit } of task.entries) {
+    if (kind !== "review" || entryPhase !== phase) continue;
+    const applied = limitOfReview(task, cycles, number, phase);
     if (applied !== null && applied !== limit) problems.push(`"${heading}" was recorded, and the limit of that review is ${applied} by the limit records.`);
   }
   return problems;
@@ -414,24 +417,25 @@ export function readReviewCycles(agentsText) {
   return values.length === 1 && /^[1-9]\d*$/.test(values[0]) ? Number(values[0]) : null;
 }
 
-/** The implementation limit that applies to review `number`; null when it cannot be told. */
-export function limitOfReview(task, cycles, number) {
-  const records = task.limits.filter(({ phase }) => phase === "implementation");
+/** The limit of `phase` that applies to review `number`; null when it cannot be told. */
+export function limitOfReview(task, cycles, number, phase = "implementation") {
+  const records = task.limits.filter((one) => one.phase === phase);
   if (records.some(({ limit }) => limit === null)) return null;
   return records.findLast(({ from }) => from <= number)?.limit ?? cycles;
 }
 
-/** The latest implementation limit, whatever review it applies from; null when it cannot be told. */
-export function latestLimit(task, cycles) {
-  const records = task.limits.filter(({ phase }) => phase === "implementation");
+/** The latest limit of `phase`, whatever review it applies from; null when it cannot be told. */
+export function latestLimit(task, cycles, phase = "implementation") {
+  const records = task.limits.filter((one) => one.phase === phase);
   return records.length === 0 ? cycles : records.at(-1).limit;
 }
 
-export const countReviews = (task) => task.entries.filter(({ kind, phase }) => kind === "review" && phase === "implementation").length;
+export const countReviews = (task, phase = "implementation") =>
+  task.entries.filter((entry) => entry.kind === "review" && entry.phase === phase).length;
 
-/** Whether another review fits once `counted` reviews are counted. Never with a missing or manual limit. */
-export function anotherReviewFits(task, cycles, counted) {
-  const limits = [latestLimit(task, cycles), limitOfReview(task, cycles, counted + 1)];
+/** Whether another review of `phase` fits once `counted` reviews are counted. Never with a missing or manual limit. */
+export function anotherReviewFits(task, cycles, counted, phase = "implementation") {
+  const limits = [latestLimit(task, cycles, phase), limitOfReview(task, cycles, counted + 1, phase)];
   return limits.every((limit) => Number.isInteger(limit) && counted < limit);
 }
 

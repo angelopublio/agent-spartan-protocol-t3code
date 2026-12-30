@@ -95,6 +95,14 @@ export function readSummary(text, handoff) {
 
 const replyPath =(folder, handoff) => path.join(folder, `${handoff}${SUFFIX}.txt`);
 
+async function keepRefused(folder, handoff, suffix, text) {
+  for (let i = 1; ; i += 1) {
+    const name = `${handoff}${suffix}.not-captured${i === 1 ? "" : `-${i}`}.txt`;
+    const status = await writeWhole(folder, name, text);
+    if (status !== "other") return { file: path.join(folder, name), created: status === "created" };
+  }
+}
+
 /** Every stored reply of the task, by handoff. Files kept as `.not-captured` are not replies. */
 export async function listReplies(folder) {
   const names = await namesIn(folder);
@@ -110,12 +118,43 @@ export async function listReplies(folder) {
 export const storeReply = (folder, handoff, text) => createWhole(folder, `${handoff}${SUFFIX}.txt`, text);
 
 /** Keeps a refused reply for the human, under a name that nothing reads back. */
-export async function keepRefusedReply(folder, handoff, text) {
-  for (let i = 1; ; i += 1) {
-    const name = `${handoff}${SUFFIX}.not-captured${i === 1 ? "" : `-${i}`}.txt`;
-    if (await createWhole(folder, name, text)) return path.join(folder, name);
+export const keepRefusedReply = async (folder, handoff, text) => (await keepRefused(folder, handoff, SUFFIX, text)).file;
+
+const PLAN_SUFFIX = "-plan-review";
+const PLAN_FILE = /^(HX-(?:(?!000)\d{3}|[1-9]\d{3,}))-([0-9a-f]{12})-limit-([1-9]\d*)-plan-review\.txt$/;
+
+/** Every stored plan reply of the task, with its handoff, reviewed task hash prefix, and effective limit. */
+export async function listPlanReplies(folder) {
+  const names = await namesIn(folder);
+  const replies = [];
+  for (const name of names) {
+    if (!name.endsWith(`${PLAN_SUFFIX}.txt`)) continue;
+    const text = await readFile(path.join(folder, name), "utf8");
+    const match = name.match(PLAN_FILE);
+    if (!match) {
+      const handoff = name.match(/^(HX-\d+)-/)?.[1] ?? name;
+      replies.push({ handoff, taskHash: null, limit: null, name, invalidName: true, text });
+      continue;
+    }
+    replies.push({ handoff: match[1], taskHash: match[2], limit: Number(match[3]), name, text });
   }
+  return replies;
 }
+
+/** Stores a plan reply whole under `<handoff>-<taskHash>-limit-<limit>-plan-review.txt`. Returns false if another reply for `handoff` exists. */
+export async function storePlanReply(folder, handoff, taskHash, limit, text) {
+  const target = `${handoff}-${taskHash}-limit-${limit}${PLAN_SUFFIX}.txt`;
+  const existing = (await namesIn(folder)).filter((name) => {
+    if (!name.endsWith(`${PLAN_SUFFIX}.txt`) || name === target) return false;
+    const match = name.match(PLAN_FILE);
+    return (match ? match[1] : name.match(/^(HX-\d+)-/)?.[1]) === handoff;
+  });
+  if (existing.length > 0) return false;
+  return createWhole(folder, target, text);
+}
+
+/** Keeps a refused plan reply for the human, under a name that nothing reads back. */
+export const keepRefusedPlanReply = (folder, handoff, text) => keepRefused(folder, handoff, PLAN_SUFFIX, text);
 
 export async function namesIn(folder) {
   try {
@@ -131,7 +170,7 @@ export async function namesIn(folder) {
 // target folder's parent), so a crash between the two leaves the target folder as it was. A crash
 // after the link leaves the draft as a second name of the stored file, so every draft is a new
 // file and no earlier one is written to.
-export async function createWhole(folder, name, text, { draftDir = path.dirname(folder) } = {}) {
+async function writeWhole(folder, name, text, { draftDir = path.dirname(folder) } = {}) {
   await mkdir(folder, { recursive: true });
   await mkdir(draftDir, { recursive: true });
   const target = path.join(folder, name);
@@ -139,12 +178,14 @@ export async function createWhole(folder, name, text, { draftDir = path.dirname(
   await writeFile(draft, text, { flag: "wx" });
   try {
     await link(draft, target);
-    return true;
+    return "created";
   } catch (error) {
     if (error.code !== "EEXIST") throw error;
     // The same text is the same file: a step cut by a crash runs again.
-    return (await readFile(target, "utf8")) === text;
+    return (await readFile(target, "utf8")) === text ? "same" : "other";
   } finally {
     await rm(draft, { force: true });
   }
 }
+
+export const createWhole = async (folder, name, text, options) => (await writeWhole(folder, name, text, options)) !== "other";

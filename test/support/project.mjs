@@ -1,6 +1,7 @@
 // A synthetic project with one Spartan task, in a temporary folder.
 
 import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
 import { appendFile, cp, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -147,6 +148,19 @@ const FIRST = `export const lastItems = (list, count) => list.slice(-count);\n`;
 export const CORRECTED = `export const lastItems = (list, count) => (count === 0 ? [] : list.slice(-count));\n`;
 
 let template = null;
+let copiesRoot = null;
+
+/** Temporary parent folder for review copies in tests, cleaned up on process exit. */
+export function testCopiesRoot() {
+  copiesRoot ??= realpath(os.tmpdir())
+    .then((tmp) => mkdtemp(path.join(tmp, "spartan-copies-")))
+    .then((dir) => {
+      process.once("exit", () => run("rm", ["-rf", dir]).catch(() => {}));
+      return dir;
+    });
+  return copiesRoot;
+}
+
 async function makeTemplate() {
   await ensureDirectGit();
   const folder = await mkdtemp(path.join(await realpath(os.tmpdir()), "spartan-template-"));
@@ -191,13 +205,11 @@ export async function makeProject(t, { task = {}, worktree = false, agents = nul
   const runProfileFile = path.join(opsRoot, ".spartan-t3code/0002-run.json");
   await mkdir(path.dirname(taskFile), { recursive: true });
   await writeFile(taskFile, taskText(task));
-  const copies = path.join(folder, "copies");
-  const copy = path.join(copies, "review-1");
-  await mkdir(copy, { recursive: true });
-  const settings = { opsRoot, t3ReviewCopies: copies };
-  // Written at once, which is much faster than one Git command for each.
-  const lines = Object.entries(settings).map(([name, value]) => `\t${name} = ${value}\n`);
-  await appendFile(path.join(folder, "code/.git/config"), `[spartan]\n${lines.join("")}`);
+  const shared = await realpath(path.join(folder, "code/.git"));
+  const hash = createHash("sha256").update(shared).digest("hex").slice(0, 12);
+  const copy = path.join(await testCopiesRoot(), `code-${hash}`);
+  t.after(() => rm(copy, { recursive: true, force: true }));
+  await appendFile(path.join(folder, "code/.git/config"), `[spartan]\n\topsRoot = ${opsRoot}\n`);
 
   const replyFile = (handoff) => path.join(repliesFolder, `${handoff}-implementation-review.txt`);
   return {

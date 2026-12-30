@@ -1,5 +1,5 @@
 // Unit coverage for host descriptors, active pair matrix, vendor resolution, dispatch options,
-// handoff envelopes, visible signals, reply vendor checks, and v1/v2 account profile records.
+// handoff envelopes, visible signals, reply vendor checks, and v2 account profile records.
 
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
@@ -9,7 +9,6 @@ import {
   boundImplementerFromRecord,
   parseAccountProfiles,
   parseProfileRecord,
-  profileDigest,
   resolveProfile,
   verifyProfileRecord,
 } from "../../src/account-profiles.mjs";
@@ -21,7 +20,7 @@ import { decide, readProject } from "../../src/rules.mjs";
 import { findHandoffProblem, parseTask } from "../../src/task-file.mjs";
 import { hashOf } from "../../src/task-store.mjs";
 import { attribution, blockCorrection, envelope, issueReview, recordReview } from "../../src/task-text.mjs";
-import { confirmEnd, look } from "../../src/work.mjs";
+import { classifySettleError, confirmEnd, look } from "../../src/work.mjs";
 import { agentsFile, replyText, TASK_PATH, taskText } from "../support/project.mjs";
 
 const CODE = { head: "main 1", refs: "1", index: "1", tracked: "1", untracked: "1" };
@@ -324,7 +323,7 @@ describe("visible signals in work.look for Antigravity", () => {
   });
 });
 
-describe("version 2 and version 1 account profile records and role-swap protection", () => {
+describe("version 2 account profile records and role-swap protection", () => {
   const V2_AGY = {
     version: 2,
     taskPath: TASK_PATH,
@@ -337,14 +336,7 @@ describe("version 2 and version 1 account profile records and role-swap protecti
     },
   };
 
-  const V1_CLAUDE = {
-    version: 1,
-    taskPath: TASK_PATH,
-    alias: "cobalt",
-    digest: profileDigest({ Codex: "codex-1", "Claude Code": "claude-1" }),
-  };
-
-  it("parses and verifies valid v2 and v1 records and extracts bound implementer", () => {
+  it("parses and verifies valid v2 records and extracts bound implementer", () => {
     const parsedV2 = parseProfileRecord(JSON.stringify(V2_AGY));
     assert.equal(parsedV2.status, "valid");
     assert.deepEqual(boundImplementerFromRecord(parsedV2.record), { host: "Antigravity", instanceId: "agy-1" });
@@ -357,25 +349,9 @@ describe("version 2 and version 1 account profile records and role-swap protecti
       }),
       { ok: true },
     );
-
-    const parsedV1 = parseProfileRecord(JSON.stringify(V1_CLAUDE));
-    assert.equal(parsedV1.status, "valid");
-    assert.deepEqual(boundImplementerFromRecord(parsedV1.record), { host: "Claude Code", instanceId: null });
-    assert.deepEqual(
-      verifyProfileRecord(parsedV1.record, {
-        taskPath: TASK_PATH,
-        alias: "cobalt",
-        source: "table",
-        bindings: {
-          "reviewer.implementation": { host: "Codex", instanceId: "codex-1" },
-          implementer: { host: "Claude Code", instanceId: "claude-1" },
-        },
-      }),
-      { ok: true },
-    );
   });
 
-  it("rejects role swaps with the same host and instance set (even with no handoff) on both v2 and v1", () => {
+  it("rejects role swaps with the same host and instance set (even with no handoff)", () => {
     const parsedV2 = parseProfileRecord(JSON.stringify(V2_AGY)).record;
     const swappedV2 = verifyProfileRecord(parsedV2, {
       taskPath: TASK_PATH,
@@ -388,53 +364,14 @@ describe("version 2 and version 1 account profile records and role-swap protecti
     });
     assert.equal(swappedV2.ok, false);
     assert.match(swappedV2.reason, /bound to Codex for "reviewer\.implementation", not Antigravity/);
-
-    const parsedV1 = parseProfileRecord(JSON.stringify(V1_CLAUDE)).record;
-    const swappedV1 = verifyProfileRecord(parsedV1, {
-      taskPath: TASK_PATH,
-      alias: "cobalt",
-      source: "table",
-      bindings: {
-        "reviewer.implementation": { host: "Claude Code", instanceId: "claude-1" },
-        implementer: { host: "Codex", instanceId: "codex-1" },
-      },
-    });
-    assert.equal(swappedV1.ok, false);
-    assert.match(swappedV1.reason, /version 1/);
-
-    // Reversed digest order does not match v1.
-    const reversedDigest = createHash("sha256")
-      .update(JSON.stringify([["Claude Code", "claude-1"], ["Codex", "codex-1"]]))
-      .digest("hex");
-    const wrongOrder = verifyProfileRecord({ ...V1_CLAUDE, digest: reversedDigest }, {
-      taskPath: TASK_PATH,
-      alias: "cobalt",
-      source: "table",
-      bindings: {
-        "reviewer.implementation": { host: "Codex", instanceId: "codex-1" },
-        implementer: { host: "Claude Code", instanceId: "claude-1" },
-      },
-    });
-    assert.equal(wrongOrder.ok, false);
-    assert.match(wrongOrder.reason, /required provider mappings.+changed/);
-
-    // v1 cannot be used with Antigravity.
-    const v1WithAgy = verifyProfileRecord(parsedV1, {
-      taskPath: TASK_PATH,
-      alias: "cobalt",
-      source: "table",
-      bindings: V2_AGY.phases.implementation,
-    });
-    assert.equal(v1WithAgy.ok, false);
-    assert.match(v1WithAgy.reason, /version 1/);
   });
 
-  it("rejects duplicate JSON keys and unknown or missing fields in v2 and v1 records", () => {
+  it("rejects duplicate JSON keys and unknown or missing fields in v2 records", () => {
     const invalid = [
       '{"version":2,"version":2,"taskPath":"spartan/tasks/0002-last-items.md","alias":"cobalt","phases":{"implementation":{"reviewer.implementation":{"host":"Codex","instanceId":"c1"},"implementer":{"host":"Antigravity","instanceId":"a1"}}}}',
       '{"version":2,"taskPath":"spartan/tasks/0002-last-items.md","alias":"cobalt","phases":{"implementation":{"reviewer.implementation":{"host":"Codex","h\\u006fst":"Codex","instanceId":"c1"},"implementer":{"host":"Antigravity","instanceId":"a1"}}}}',
-      '{"version":1,"alias":"cobalt","\\u0061lias":"cobalt","taskPath":"spartan/tasks/0002-last-items.md","digest":"' + V1_CLAUDE.digest + '"}',
       JSON.stringify({ ...V2_AGY, extra: true }),
+      JSON.stringify({ ...V2_AGY, version: 1 }),
       JSON.stringify({ ...V2_AGY, version: 3 }),
       JSON.stringify({ ...V2_AGY, phases: { implementation: V2_AGY.phases.implementation, plan: {} } }),
       JSON.stringify({ ...V2_AGY, phases: {} }),
@@ -745,5 +682,13 @@ describe("version 2 and version 1 account profile records and role-swap protecti
       assert.deepEqual(calls, ["workflow:cur"], "earlier stage survivor does not hide current stage or get settled");
       assert.ok(timeouts.every(([, , t]) => t === 4000));
     }
+  });
+
+  it("classifySettleError reads stderr first, falls back to message, and ignores --json in error text", () => {
+    assert.equal(classifySettleError({ message: "Command failed: t3 thread settle id --json\ndetached worker active", stderr: "detached worker active\n" }), "unconfirmed");
+    assert.equal(classifySettleError({ message: "Command failed: t3 thread settle id --json", stderr: "" }), "unconfirmed");
+    assert.equal(classifySettleError(new SyntaxError("Unexpected token")), "ordinary");
+    assert.equal(classifySettleError({ message: "t3 exited with code 1", stderr: "" }), "ordinary");
+    assert.equal(classifySettleError({ message: "t3 exited with code 1", stderr: "detached worker active\n" }), "unconfirmed");
   });
 });

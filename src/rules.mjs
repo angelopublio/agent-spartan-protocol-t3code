@@ -2,7 +2,7 @@
 // the task, the text of AGENTS.md, the stored replies and the state that the workflow keeps.
 
 import { changedParts, PROJECT } from "./checkout.mjs";
-import { checkActiveRoutes } from "./hosts.mjs";
+import { checkPhaseRoutes } from "./hosts.mjs";
 import { checkReply, readReply } from "./replies.mjs";
 import { checkRoute } from "./route-check.mjs";
 import { stop } from "./stops.mjs";
@@ -26,27 +26,132 @@ import {
 import { hashOf } from "./task-store.mjs";
 import { closingPrompt, isNone, readOwnStop } from "./task-text.mjs";
 
-const ACTIVE_BINDINGS = ["reviewer.implementation", "implementer"];
+const ACTIVE_BINDINGS = {
+  implementation: ["reviewer.implementation", "implementer"],
+  plan: ["planner", "reviewer.plan", "implementer"],
+};
 
-/** The two routes, declared account profile (or null) and review cycles that AGENTS.md declares, or a stop. */
-export function readProject(agentsText) {
+/** The routes, declared account profile (or null) and review cycles that AGENTS.md declares for `phase`, or a stop. */
+export function readProject(agentsText, phase = "implementation") {
   const routes = {};
-  for (const binding of ACTIVE_BINDINGS) {
+  for (const binding of ACTIVE_BINDINGS[phase]) {
     const found = checkRoute(agentsText, { binding });
     if (!found.ok) return stop("route", found.message);
     routes[binding] = found.route;
   }
-  const checked = checkActiveRoutes({ reviewer: routes["reviewer.implementation"], implementer: routes.implementer });
+  const reviewer = routes[`reviewer.${phase}`];
+  const producer = routes[phase === "plan" ? "planner" : "implementer"];
+  const arbiter = phase === "plan" ? checkRoute(agentsText, { binding: "arbiter.plan" }) : null;
+  if (arbiter && !arbiter.ok && arbiter.reason !== "binding-not-declared") return stop("route", arbiter.message);
+  const checked = checkPhaseRoutes(phase, { reviewer, producer });
   if (!checked.ok) return stop("route", checked.reason);
-  return {
-    reviewer: checked.reviewer,
-    implementer: checked.implementer,
-    accountProfile: routes["reviewer.implementation"].accountProfile,
-    cycles: readReviewCycles(agentsText),
-  };
+  const common = { reviewer: checked.reviewer, accountProfile: reviewer.accountProfile, cycles: readReviewCycles(agentsText) };
+  return phase === "plan"
+    ? { phase: "plan", ...common, planner: checked.producer, implementer: routes.implementer, arbiter: arbiter.ok ? arbiter.route : null }
+    : { ...common, implementer: checked.producer };
 }
 
 const implementationLimits = (task) => task.limits.filter(({ phase }) => phase === "implementation");
+
+/** Every action that a plan review run can decide to do next. */
+export const PLAN_ACTIONS = ["review", "approve", "correct", "arbitrate", "limit", "block"];
+
+/**
+ * The next action of a plan review run, or a stop. Decided solely from the task text, AGENTS.md
+ * and the stored plan replies (no kept state file).
+ */
+export function decidePlan({ text, taskPath, replies, project, confirmedLimit = null, startLimits = null }) {
+  const task = parseTask(text);
+  const { meta } = task;
+  const pending = isHandoffId(meta.next_handoff_id);
+  const handoff = [meta.next_handoff_id, meta.handoff_id].find(isHandoffId) ?? null;
+  const halt = (reasonCode, reason) => stop(reasonCode, reason, { handoff });
+
+  if (task.problems.length > 0) return halt("entries", task.problems.join(" "));
+  if (meta.status !== "active") {
+    return halt("task", `The task's status is "${meta.status}".${meta.status === "blocked" ? " Its `## Blockers` says what it waits for." : ""}`);
+  }
+  if (meta.task_type !== "planning") return halt("task", `The task's type is "${meta.task_type}".`);
+  if (meta.phase !== "planning") return halt("task", `The task's phase is "${meta.phase}"; expected "planning".`);
+
+  if (startLimits === null) {
+    const unconfirmed = findUnconfirmedLimit(task, project.cycles, confirmedLimit, "plan");
+    if (unconfirmed) return halt("confirmation", unconfirmed);
+  }
+  if (!pending) return halt("handoff", "The task has no pending handoff.");
+
+  const stray = findStrayReply(task, replies, handoff, "plan");
+  if (stray) return halt("state", stray);
+  const conflicts = findLimitConflicts(task, project.cycles, "plan");
+  if (conflicts.length > 0) return halt("entries", conflicts.join(" "));
+
+  const approved = task.entries.find(({ phase, verdict }) => phase === "plan" && verdict === "APPROVED");
+  if (approved) return halt("state", `The plan is already approved in "${approved.heading}", so nothing is left for this workflow.`);
+  const arbitrated = task.entries.find(({ kind, phase }) => kind === "arbitration" && phase === "plan");
+  if (arbitrated) return halt("state", `The task already has "${arbitrated.heading}", so nothing is left for this workflow.`);
+  const implEntry = task.entries.find(({ phase }) => phase === "implementation");
+  if (implEntry) return halt("state", `The task already has "${implEntry.heading}", so nothing is left for this workflow.`);
+
+  const existing = task.entries.find((candidate) => candidate.handoff === handoff);
+  if (existing) return halt("state", `${handoff} is still pending and already has the entry "${existing.heading}".`);
+  if (!isReviewHandoff(task)) return halt("handoff", `The pending handoff ${handoff} is for "${meta.next_role}", not for a review.`);
+  const problem = findHandoffProblem(task, { taskPath, host: project.reviewer.host, permission: "read-only" });
+  if (problem) return halt("handoff", problem);
+
+  const matching = replies.filter((candidate) => candidate.handoff === handoff);
+  if (matching.length > 1) return halt("state", `More than one stored reply exists for ${handoff}.`);
+  const stored = matching[0] ?? null;
+
+  const counted = countReviews(task, "plan");
+  const number = counted + 1;
+  const limit = limitOfReview(task, project.cycles, number, "plan");
+  const added = startLimits === null ? [] : task.limits.filter(({ phase, raw, change }) => phase === "plan" && change && !startLimits.includes(raw));
+  const act = (action, fields = {}) => {
+    if (!PLAN_ACTIONS.includes(action)) throw new Error(`"${action}" is not a plan action.`);
+    return { handoff, nextHandoff: nextHandoffId(handoff), action, ...fields };
+  };
+
+  if (!stored) {
+    if (added.length > 0) return halt("limit-changed", "A plan limit change was added after this run started, and nobody confirmed it.");
+    if (!anotherReviewFits(task, project.cycles, counted, "plan")) {
+      return halt("limit-reached", `${counted} plan reviews are counted, and the latest limit is ${latestLimit(task, project.cycles, "plan") ?? "missing or unreadable"}, so no other review fits.`);
+    }
+    return act("review", { number, limit, role: meta.next_role });
+  }
+
+  const checked = checkReply(stored.text, { handoff, route: project.reviewer });
+  if (!checked.ok) return halt("state", `The stored reply for ${handoff} is not valid. ${checked.reason}`);
+  if (stored.taskHash !== hashOf(text).slice(0, 12)) {
+    return halt("task-changed", `The stored reply for ${handoff} was made for another text of the task. Restore that text, or adopt the reply by hand.`);
+  }
+  if (!Number.isInteger(stored.limit) || stored.limit !== limit) {
+    return halt(
+      "state",
+      `The stored reply for ${handoff} was reviewed under plan limit ${stored.limit ?? "unknown"}, and the current limit for review ${number} is ${limit ?? "unreadable"}. Reconcile the limit or adopt the reply by hand.`,
+    );
+  }
+  if (!Number.isInteger(limit) || number > limit) {
+    return halt("limit-reached", `The stored reply for ${handoff} is review ${number}, and its limit is ${limit ?? "unreadable"}.`);
+  }
+
+  const { verdict, host, model, effort, vendor } = checked;
+  const base = {
+    number,
+    limit,
+    verdict,
+    execution: { host, model, effort, vendor },
+    heading: reviewHeading({ phase: "plan", number, limit, handoff, verdict }),
+    freeze: !task.limits.some(({ phase, from }) => phase === "plan" && from <= number),
+    reply: stored.text,
+  };
+  if (verdict === "APPROVED") return act("approve", base);
+  if (verdict === "BLOCKED") return act("block", base);
+  if (anotherReviewFits(task, project.cycles, number, "plan")) return act("correct", base);
+  const latest = latestLimit(task, project.cycles, "plan");
+  // Arbitration applies only when the review reached its own limit and no manual or lower limit took effect next.
+  const canArbitrate = number === limit && Number.isInteger(latest) && latest === limit && project.arbiter !== null;
+  return act(canArbitrate ? "arbitrate" : "limit", base);
+}
 
 /** Everything that a run can decide to do next. */
 export const ACTIONS = ["review", "record", "correct", "resume", "finish", "close"];
@@ -157,7 +262,7 @@ export function decide({ run, text, taskPath, replies, project, confirmedLimit, 
   };
   const number = counted + 1;
   const limit = limitOfReview(task, project.cycles, number);
-  const added = startLimits === null ? [] : task.limits.filter(({ raw, change }) => change && !startLimits.includes(raw));
+  const added = startLimits === null ? [] : task.limits.filter(({ phase, raw, change }) => phase === "implementation" && change && !startLimits.includes(raw));
   if (!reply) {
     if (added.length > 0) return halt("limit-changed", "A limit change was added after this run started, and nobody confirmed it.");
     if (!anotherReviewFits(task, project.cycles, counted)) return halt("limit-reached", noRoom(task, project, counted));
@@ -186,7 +291,8 @@ export function decide({ run, text, taskPath, replies, project, confirmedLimit, 
 
 export const foreignState = (file) => `${file} was not written by the workflow, which needs that place. Nothing was written. Move that file away.`;
 
-export const limitRecords = (text) => parseTask(text).limits.map(({ raw }) => raw);
+export const limitRecords = (text, phase = "implementation") =>
+  parseTask(text).limits.filter((record) => record.phase === phase).map(({ raw }) => raw);
 
 const noRoom = (task, project, counted) =>
   `${counted} implementation reviews are counted, and the latest limit is ${latestLimit(task, project.cycles) ?? "missing or unreadable"}, so no other review fits.`;
@@ -267,24 +373,29 @@ function findEdited(state, code) {
 }
 
 /** Why the limit of a run that starts, or that goes on from another one, is not confirmed, or null. */
-export function findUnconfirmedLimit(task, cycles, confirmedLimit) {
-  const latest = latestLimit(task, cycles);
+export function findUnconfirmedLimit(task, cycles, confirmedLimit, phase = "implementation") {
+  const latest = latestLimit(task, cycles, phase);
   const known = latest === null ? "cannot be told" : `is ${latest}`;
+  const phaseLimits = task.limits.filter((record) => record.phase === phase);
   if (confirmedLimit === null) {
-    return task.limits.some(({ change }) => change) ? `The task records a limit change that nobody confirmed for this run. Its latest implementation limit ${known}.` : null;
+    return phaseLimits.some(({ change }) => change) ? `The task records a limit change that nobody confirmed for this run. Its latest ${phase} limit ${known}.` : null;
   }
-  return confirmedLimit === latest ? null : `The confirmed limit is ${confirmedLimit}, and the task's latest implementation limit ${known}.`;
+  return confirmedLimit === latest ? null : `The confirmed limit is ${confirmedLimit}, and the task's latest ${phase} limit ${known}.`;
 }
 
 // A reply for another handoff is only history when its review was recorded as it was returned.
-function findStrayReply(task, replies, handoff) {
-  for (const { handoff: other, text } of replies) {
+export function findStrayReply(task, replies, handoff, phase = "implementation") {
+  for (const { handoff: other, text, limit = undefined, invalidName = false, name = "" } of replies) {
+    if (invalidName) return `The stored plan reply "${name}" does not follow the expected filename format.`;
     if (other === handoff) continue;
-    const entry = task.entries.find((candidate) => candidate.handoff === other && candidate.phase === "implementation");
+    const entry = task.entries.find((candidate) => candidate.handoff === other && candidate.phase === phase);
     if (!entry) return `The stored reply for ${other} is not recorded in the task.`;
     const reply = readReply(text);
     if (!reply.ok || reply.handoff !== other) return `The stored reply for ${other} is not valid.`;
     if (reply.verdict !== entry.verdict) return `The stored reply for ${other} says ${reply.verdict} and its entry says ${entry.verdict}.`;
+    if (phase === "plan" && entry.kind === "review" && Number.isInteger(limit) && limit !== entry.limit) {
+      return `The stored reply for ${other} was reviewed under plan limit ${limit} and its entry says limit ${entry.limit}.`;
+    }
   }
   return null;
 }

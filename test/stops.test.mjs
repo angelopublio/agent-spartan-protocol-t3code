@@ -20,7 +20,7 @@ async function stopsWith(t, { code, reason, agents = [], task, before, verdicts 
   const project = await makeProject(t, { task });
   await before?.(project);
   const actions = Object.fromEntries(Object.entries(on ?? {}).map(([point, action]) => [point, (request) => action({ ...request, project })]));
-  const server = createServer({ agent: standIns({ verdicts, on: actions, close }), ...options });
+  const server = createServer({ agent: standIns({ verdicts, on: actions, close }), ...(project.reviewCopiesFolder ? { reviewCopiesFolder: project.reviewCopiesFolder } : {}), ...options });
   const run = await server.start({ ...project.input, ...input });
 
   assert.equal(run.status, "stopped", run.detail);
@@ -51,14 +51,11 @@ cases("the input and the settings", [
   ["the task does not exist", { code: "settings", reason: /0 task files/, before: ({ taskFile }) => rm(taskFile) }],
   ["the repository is not the top folder", { code: "settings", reason: /not the top folder/, before: (project) => void (project.input.repository = path.join(project.repository, "src")) }],
   ["the repository is a relative path", { code: "settings", reason: /not an absolute path/, input: { repository: "code" } }],
-  ["a setting is missing", { code: "settings", reason: /spartan\.t3ReviewCopies/, before: setting("spartan.t3ReviewCopies", null) }],
+  ["a setting is missing", { code: "settings", reason: /spartan\.opsRoot/, before: setting("spartan.opsRoot", null) }],
   ["the copies are inside the repository", {
     code: "settings",
     reason: /must be outside the code repository/,
-    before: async (project) => {
-      await mkdir(path.join(project.repository, "node_modules/review-1"));
-      await setting("spartan.t3ReviewCopies", path.join(project.repository, "node_modules"))(project);
-    },
+    before: (project) => void (project.reviewCopiesFolder = path.join(project.repository, "node_modules")),
   }],
   ["the operations root is inside the repository", { code: "settings", reason: /outside each other/, before: (project) => setting("spartan.opsRoot", path.join(project.repository, "src"))(project) }],
   ["another repository is inside the checkout", { code: "settings", reason: /another repository/, before: ({ repository }) => git(repository, "init", "-q", "inner").then(() => git(path.join(repository, "inner"), "commit", "-q", "--allow-empty", "-m", "x")) }],
@@ -76,11 +73,40 @@ it("a task that is not a four-digit number stops, and the message repeats it", a
   assert.match(run.detail, /^Task 2: stopped \(settings\)\. .*four-digit/);
 });
 
-it("a reviewer's copy inside the temporary folder is refused", async (t) => {
-  const project = await makeProject(t);
-  const server = createServer({ agent: standIns({ verdicts: [] }), temporaryFolders: [project.folder] });
-  const run = await server.start(project.input);
-  assert.match(run.detail, /stopped \(settings\).+outside the temporary folder/);
+it("registers the review copy in T3 Code: new, already exists, or refused", async (t) => {
+  // New registration succeeds and runs only once per run (even across two reviews).
+  {
+    const project = await makeProject(t);
+    const server = createServer({ agent: standIns({ verdicts: ["CHANGES_REQUESTED", "APPROVED"] }) });
+    const run = await server.start(project.input);
+    assert.equal(run.status, "completed", run.detail);
+    assert.equal(server.projectAdds.length, 1);
+    assert.deepEqual(server.projectAdds[0], { command: "t3", folder: project.copy, title: "code (review copy)" });
+    assert.equal(server.projects.get(project.copy), "code (review copy)");
+  }
+  // Already registered ("An active project already exists") counts as success.
+  {
+    const project = await makeProject(t);
+    const server = createServer({ agent: standIns({ verdicts: ["APPROVED"] }) });
+    server.projects.set(project.copy, "code (review copy)");
+    const run = await server.start(project.input);
+    assert.equal(run.status, "completed", run.detail);
+    assert.equal(server.projectAdds.length, 1);
+  }
+  // Any other error stops with copy and shows the command.
+  {
+    const project = await makeProject(t);
+    const server = createServer({ agent: standIns({ verdicts: ["APPROVED"] }) });
+    server.onAddProject = async () => {
+      const error = new Error("Command failed");
+      error.stderr = "server unreachable\n";
+      throw error;
+    };
+    const run = await server.start(project.input);
+    assert.equal(run.status, "stopped");
+    assert.match(run.detail, /stopped \(copy\).+server unreachable.+t3 project add .+ --title 'code \(review copy\)'/);
+    assert.deepEqual(server.events.filter((e) => e.startsWith("agent HX")), []);
+  }
 });
 
 cases("before an agent starts", [
@@ -104,7 +130,10 @@ cases("before an agent starts", [
   ["the folder of the copy holds something else", {
     code: "copy",
     reason: /was not made by a review/,
-    before: ({ copy }) => writeFile(path.join(copy, "notes.txt"), "mine"),
+    before: async ({ copy }) => {
+      await mkdir(copy, { recursive: true });
+      await writeFile(path.join(copy, "notes.txt"), "mine");
+    },
   }],
 ]);
 

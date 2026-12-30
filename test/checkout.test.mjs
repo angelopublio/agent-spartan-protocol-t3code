@@ -287,6 +287,89 @@ describe("changes during a review", { concurrency: 8 }, () => {
     });
   }
 
+  it("implementation reviewer modifying, deleting, or symlinking the copied task is refused with copy-changed", async (t) => {
+    const cases = [
+      ["modified copied task", async (copiedTask) => writeFile(copiedTask, (await readFile(copiedTask, "utf8")).replace("Keep it small.", "Keep it huge."))],
+      ["deleted copied task", async (copiedTask) => rm(copiedTask)],
+      ["symlinked copied task", async (copiedTask) => {
+        await rm(copiedTask);
+        await symlink("/etc/hosts", copiedTask);
+      }],
+    ];
+    for (const [name, tamper] of cases) {
+      const project = await makeProject(t);
+      const { run } = await start(project, {
+        verdicts: ["APPROVED"],
+        on: {
+          "reviewer: working": async ({ options }) => {
+            const opsRoot = await git(options.project, "config", "spartan.opsRoot");
+            await tamper(path.join(opsRoot, TASK_PATH));
+          },
+        },
+      });
+      assert.equal(run.status, "stopped", name);
+      assert.match(run.detail, /stopped \(copy-changed\)/, `${name}: ${run.detail}`);
+      assert.deepEqual(await project.replies(), NOT_CAPTURED, name);
+    }
+  });
+
+  it("refuses symlinks at copy directory, .git or marker, and refuses a marker owned by another project", async (t) => {
+    const projectB = await makeProject(t);
+    await makeCopy({ repository: projectB.repository, copy: projectB.copy, taskFile: projectB.taskFile, taskPath: TASK_PATH });
+    const sentinel = path.join(projectB.copy, "keep-me.txt");
+    await writeFile(sentinel, "belongs to B\n");
+
+    // 1. Project A's expected copy directory is a symlink pointing to project B's marked copy.
+    {
+      const projectA = await makeProject(t);
+      await symlink(projectB.copy, projectA.copy);
+      const { run, server } = await start(projectA, { verdicts: ["APPROVED"] });
+      assert.equal(run.status, "stopped");
+      assert.match(run.detail, /stopped \(copy\)/, run.detail);
+      assert.equal(server.projectAdds.length, 0, "must not register B's directory");
+      assert.equal(await readFile(sentinel, "utf8"), "belongs to B\n", "must not clear B's copy");
+    }
+
+    // 2. Project A's copy directory contains unrelated files and a .git symlink to project B's .git.
+    {
+      const projectA = await makeProject(t);
+      await mkdir(projectA.copy, { recursive: true });
+      const unrelated = path.join(projectA.copy, "unrelated.txt");
+      await writeFile(unrelated, "mine\n");
+      await symlink(path.join(projectB.copy, ".git"), path.join(projectA.copy, ".git"));
+      const { run, server } = await start(projectA, { verdicts: ["APPROVED"] });
+      assert.equal(run.status, "stopped");
+      assert.match(run.detail, /stopped \(copy\)/, run.detail);
+      assert.equal(server.projectAdds.length, 0, "must not register directory with symlinked .git");
+      assert.equal(await readFile(unrelated, "utf8"), "mine\n", "must not delete unrelated files");
+      assert.equal(await readFile(path.join(projectB.copy, ".git/HEAD"), "utf8").catch(() => null) !== null, true);
+    }
+
+    // 3. Project A's copy directory has a real .git whose marker is a symlink or belongs to project B.
+    {
+      const projectA = await makeProject(t);
+      await mkdir(path.join(projectA.copy, ".git"), { recursive: true });
+      await writeFile(path.join(projectA.copy, "unrelated.txt"), "mine\n");
+      await symlink(path.join(projectB.copy, ".git/spartan-review-copy"), path.join(projectA.copy, ".git/spartan-review-copy"));
+      const { run } = await start(projectA, { verdicts: ["APPROVED"] });
+      assert.equal(run.status, "stopped");
+      assert.match(run.detail, /stopped \(copy\)/, run.detail);
+      assert.equal(await readFile(path.join(projectA.copy, "unrelated.txt"), "utf8"), "mine\n");
+    }
+
+    // 4. Project A's copy directory has a real regular marker file copied from project B (wrong project hash).
+    {
+      const projectA = await makeProject(t);
+      await mkdir(path.join(projectA.copy, ".git"), { recursive: true });
+      await writeFile(path.join(projectA.copy, "unrelated.txt"), "mine\n");
+      await writeFile(path.join(projectA.copy, ".git/spartan-review-copy"), await readFile(path.join(projectB.copy, ".git/spartan-review-copy"), "utf8"));
+      const { run } = await start(projectA, { verdicts: ["APPROVED"] });
+      assert.equal(run.status, "stopped");
+      assert.match(run.detail, /stopped \(copy\)/, run.detail);
+      assert.equal(await readFile(path.join(projectA.copy, "unrelated.txt"), "utf8"), "mine\n");
+    }
+  });
+
   it("new and ignored files in the copy do not stop it", async (t) => {
     const project = await makeProject(t);
     const on = {

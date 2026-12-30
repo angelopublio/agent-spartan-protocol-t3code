@@ -2,7 +2,7 @@
 // itself is written by task-store.mjs. Only the parts named here change, and every other byte stays.
 
 import { formatInvocation, hostDescriptor, resolveVendor } from "./hosts.mjs";
-import { findVerdicts, firstEntry, firstLimitRecord, hasTaskLine, outline, readRecord } from "./task-file.mjs";
+import { findVerdicts, firstEntry, firstLimitRecord, hasTaskLine, outline, readRecord, sectionText } from "./task-file.mjs";
 
 const CLEAR = "No proposal is outstanding.";
 const PROTECTED = "The review headings below are protected state: compaction may shorten the text under them, but never removes, merges or rewords a heading.";
@@ -72,9 +72,9 @@ function edit(text) {
     },
 
     /** Puts the first limit record before any other of its phase, or at the end of the section. */
-    limit(record) {
+    limit(record, phase = "implementation") {
       const { start, end } = only("Decisions");
-      const other = visible.findIndex((line, i) => i >= start && i < end && readRecord(line)?.phase === "implementation");
+      const other = visible.findIndex((line, i) => i >= start && i < end && readRecord(line)?.phase === phase);
       if (other === -1) return editor.append("Decisions", `${record}${eol}`);
       insert(other, `${raw[other].match(/^\s*/)[0]}${record}`, eol);
       return editor;
@@ -133,32 +133,36 @@ function nested(title, text) {
   return `- ${title}\n${body.split(/\r?\n/).map((line) => (line === "" ? "" : `${indent}${line}`)).join("\n")}\n`;
 }
 
-/** The two blocks of a handoff. */
-export const envelope = ({ route, binding, role, handoff, permission, invocation = hostDescriptor(route.host).invocation, prompt }) => `\`\`\`text
-Recommended execution (human decides):
-- Host: ${route.host} (the repository binds ${binding} to ${route.host})
-- Model and effort: ${route.model} at ${route.effort} effort
-- Role: ${role}
-- Handoff: ${handoff}
-- Permission: ${permission}
-- Invocation: ${formatInvocation(invocation)}
-\`\`\`
+/** The two blocks of a handoff. Omits `- Invocation:` when `invocation` is null (for hosts outside HOSTS). */
+export const envelope = ({ route, binding, role, handoff, permission, invocation = hostDescriptor(route.host)?.invocation ?? null, prompt }) => {
+  const lines = [
+    "Recommended execution (human decides):",
+    `- Host: ${route.host} (the repository binds ${binding} to ${route.host})`,
+    `- Model and effort: ${route.model} at ${route.effort} effort`,
+    `- Role: ${role}`,
+    `- Handoff: ${handoff}`,
+    `- Permission: ${permission}`,
+    ...(invocation === null ? [] : [`- Invocation: ${formatInvocation(invocation)}`]),
+  ];
+  return `\`\`\`text\n${lines.join("\n")}\n\`\`\`\n\n\`\`\`text\n${prompt}\n\`\`\``;
+};
 
-\`\`\`text
-${prompt}
-\`\`\``;
-
-const reviewEnvelope = ({ reviewer }, { taskPath, handoff, reviewed }) =>
-  envelope({
+const reviewEnvelope = ({ reviewer }, { taskPath, handoff, reviewed, phase = "implementation" }) => {
+  const subject =
+    phase === "plan"
+      ? "Review the plan as a whole. Since the previous review, the plan was corrected"
+      : "Review the implementation against the task's plan and acceptance criteria. Since the previous review, the implementation was corrected";
+  return envelope({
     route: reviewer,
-    binding: "reviewer.implementation",
+    binding: `reviewer.${phase}`,
     role: "reviewer",
     handoff,
     permission: "read-only",
     prompt: `Open \`${taskPath}\` (handoff ${handoff}).
 
-Act as reviewer. Review the implementation against the task's plan and acceptance criteria. Since the previous review, the implementation was corrected to resolve the findings of ${reviewed}. Return exactly one APPROVED, CHANGES_REQUESTED, or BLOCKED verdict with findings, evidence, and the host, model, effort, and vendor you actually ran. Change no repository file. Run only checks that write nothing. A write failure from a check you could not run is not a product defect.`,
+Act as reviewer. ${subject} to resolve the findings of ${reviewed}. Return exactly one APPROVED, CHANGES_REQUESTED, or BLOCKED verdict with findings, evidence, and the host, model, effort, and vendor you actually ran. Change no repository file. Run only checks that write nothing. A write failure from a check you could not run is not a product defect.`,
   });
+};
 
 /** The prompt of the closing round. The workflow knows its own closing handoff by this text. */
 export const closingPrompt = ({ taskPath, handoff }) => `Open \`${taskPath}\` (handoff ${handoff}).
@@ -172,18 +176,24 @@ const closingEnvelope = ({ implementer }, { taskPath, handoff }) =>
   envelope({ route: implementer, binding: "implementer", role: "implementer", handoff, permission: "writable", prompt: closingPrompt({ taskPath, handoff }) });
 
 const BLOCKED = { status: "blocked", next_role: "human-operator", next_handoff_id: "none" };
-const reviewName = ({ number, limit, verdict, handoff }) => (verdict === "BLOCKED" ? `the implementation review of ${handoff}` : `implementation review ${number} of ${limit} (${handoff})`);
+const reviewName = ({ number, limit, verdict, handoff }, phase = "implementation") =>
+  verdict === "BLOCKED" ? `the ${phase} review of ${handoff}` : `${phase} review ${number} of ${limit} (${handoff})`;
 
-/** The one write that adopts a review, with what follows from it: `decision.then`. */
-export function recordReview(text, { decision, reply, project, taskPath, today }) {
-  const { handoff, nextHandoff, verdict, heading, freeze, then } = decision;
-  const task = edit(text);
+function appendReview(task, { decision, reply, phase = "implementation" }) {
+  const { verdict, heading, freeze } = decision;
   const { own, eol } = task;
   const fence = fenceFor(reply);
   const intro = `${heading}\n\nAdopted, not authored here: the reviewer's reply, unchanged. Execution: ${attribution(decision.execution)}, read-only.\n\n${fence}text\n`;
   task.append("Review", `${own(intro)}${reply}${reply.endsWith("\n") ? "" : eol}${fence}${eol}`, { apart: true });
   task.verdict(verdict);
-  if (freeze) task.limit(firstLimitRecord(decision.limit));
+  if (freeze) task.limit(firstLimitRecord(decision.limit, phase), phase);
+  return task;
+}
+
+/** The one write that adopts a review, with what follows from it: `decision.then`. */
+export function recordReview(text, { decision, reply, project, taskPath, today }) {
+  const { handoff, nextHandoff, then } = decision;
+  const task = appendReview(edit(text), { decision, reply, phase: "implementation" });
 
   const fields = { current_role: "implementer", updated_at: today, handoff_id: handoff };
   const name = reviewName(decision);
@@ -204,22 +214,157 @@ export function recordReview(text, { decision, reply, project, taskPath, today }
   return task.block(blocker).replace("Next Action", action).replace("Next Handoff", CLEAR).done();
 }
 
-const correctionsOf = (decision) =>
-  `The implementer corrects the blocking findings of ${reviewName(decision)}, which its entry in \`## Review\` holds, and runs the repository's checks. It is done when each one is resolved, with Work Completed and Evidence updated and the handoff of the next review, ${decision.nextHandoff}, issued.`;
+/** The four sections a planner correction may change in the copied task. */
+export const PLAN_SECTIONS = ["Scope", "Out of Scope", "Acceptance Criteria", "Implementation Plan"];
 
-// What the round did, as its agent reports it.
-function addWork(task, { decision, summary, project }) {
-  const { handoff } = decision;
-  const route = project ? ` on ${attribution(project.implementer)}` : "";
-  if (summary.work) task.append("Work Completed", task.own(nested(`Corrections of ${handoff}, by the implementer${route}:`, summary.work)));
-  if (summary.evidence) task.append("Evidence", task.own(nested(`Corrections of ${handoff}, as the implementer reports them:`, summary.evidence)));
+/**
+ * Verifies that `copied` differs from `original` only inside the four editable plan sections,
+ * at least one of them changed, and `Acceptance Criteria` and `Implementation Plan` are not empty.
+ */
+export function checkPlanEdits(original, copied) {
+  const orig = outline(original);
+  const copy = outline(copied);
+  const origRaw = original.split("\n").map((line, i, all) => (i < all.length - 1 ? `${line}\n` : line));
+  const copyRaw = copied.split("\n").map((line, i, all) => (i < all.length - 1 ? `${line}\n` : line));
+  const replacements = [];
+  const changed = [];
+  for (const title of PLAN_SECTIONS) {
+    const origFound = orig.find(title);
+    const copyFound = copy.find(title);
+    if (origFound.length > 1 || copyFound.length > 1) {
+      return { ok: false, reason: `The copied task has more than one "## ${title}" section.` };
+    }
+    if (origFound.length !== copyFound.length) {
+      return { ok: false, reason: `The planner added or removed "## ${title}", which is not allowed.` };
+    }
+    if (origFound.length === 0) continue;
+    const [o, c] = [origFound[0], copyFound[0]];
+    const origSlice = origRaw.slice(o.start, o.end).join("");
+    const copySlice = copyRaw.slice(c.start, c.end).join("");
+    replacements.push({ start: o.start, end: o.end, text: copySlice });
+    if (origSlice !== copySlice) changed.push(title);
+  }
+  const rebuilt = [...origRaw];
+  for (const { start, end, text } of replacements.sort((a, b) => b.start - a.start)) {
+    rebuilt.splice(start, end - start, text);
+  }
+  if (rebuilt.join("") !== copied) {
+    return { ok: false, reason: "The copied task changed outside `Scope`, `Out of Scope`, `Acceptance Criteria` and `Implementation Plan`." };
+  }
+  if (changed.length === 0) {
+    return { ok: false, reason: "None of the four editable plan sections changed." };
+  }
+  for (const required of ["Acceptance Criteria", "Implementation Plan"]) {
+    if (sectionText(copied, required) === "") {
+      return { ok: false, reason: `\`## ${required}\` is empty.` };
+    }
+  }
+  return { ok: true, changed };
+}
+
+const implementEnvelope = ({ implementer }, { taskPath, handoff }) =>
+  envelope({
+    route: implementer,
+    binding: "implementer",
+    role: "implementer",
+    handoff,
+    permission: "writable",
+    prompt: `Open \`${taskPath}\` (handoff ${handoff}).
+
+Act as implementer. Implement the approved plan and verify the acceptance criteria.
+Run the relevant repository checks and update the same task file.
+
+Return only the next handoff, or a completion notice if no work remains.`,
+  });
+
+const planArbiterEnvelope = ({ arbiter }, { taskPath, handoff }) =>
+  envelope({
+    route: arbiter,
+    binding: "arbiter.plan",
+    role: "arbiter",
+    handoff,
+    permission: "read-only",
+    prompt: `Open \`${taskPath}\` (handoff ${handoff}).
+
+Act as arbiter. The review that reached this phase's effective review limit returned CHANGES_REQUESTED. Read the outstanding findings and the corrections made against them, classify each finding as blocking or note, and return exactly one verdict: APPROVED when none is blocking, CHANGES_REQUESTED naming exactly one required change with its success condition, or BLOCKED when a human decision is needed. Do not open a new review. Include the host, model, effort, and vendor you actually ran. Change no repository file. Run only checks that write nothing.`,
+  });
+
+// What the round did, as its producer reports it.
+function addWork(task, { handoff, summary, route, role }) {
+  const on = route ? ` on ${attribution(route)}` : "";
+  if (summary.work) task.append("Work Completed", task.own(nested(`Corrections of ${handoff}, by the ${role}${on}:`, summary.work)));
+  if (summary.evidence) task.append("Evidence", task.own(nested(`Corrections of ${handoff}, as the ${role} reports them:`, summary.evidence)));
   return task;
 }
+
+/** Records an approved plan review, moves the task to implementation, and issues the implementer handoff. */
+export function recordPlanApproval(text, { decision, reply, project, taskPath, today }) {
+  const { handoff, nextHandoff } = decision;
+  const name = reviewName(decision, "plan");
+  const action = `The implementer implements the approved plan (${nextHandoff}) after ${name} approved it.`;
+  return appendReview(edit(text), { decision, reply, phase: "plan" })
+    .fields({ status: "active", phase: "implementing", task_type: "implementation", current_role: "planner", next_role: "implementer", updated_at: today, handoff_id: handoff, next_handoff_id: nextHandoff })
+    .replace("Next Action", action)
+    .replace("Next Handoff", implementEnvelope(project, { taskPath, handoff: nextHandoff }))
+    .done();
+}
+
+/** Records a plan review that reached the limit and issues the shipped read-only arbiter handoff. */
+export function recordPlanArbitration(text, { decision, reply, project, taskPath, today }) {
+  const { handoff, nextHandoff } = decision;
+  const name = reviewName(decision, "plan");
+  const action = `The arbiter settles ${name} (${nextHandoff}), which reached the plan review limit with CHANGES_REQUESTED.`;
+  return appendReview(edit(text), { decision, reply, phase: "plan" })
+    .fields({ status: "active", phase: "planning", task_type: "planning", current_role: "planner", next_role: "arbiter", updated_at: today, handoff_id: handoff, next_handoff_id: nextHandoff })
+    .replace("Next Action", action)
+    .replace("Next Handoff", planArbiterEnvelope(project, { taskPath, handoff: nextHandoff }))
+    .done();
+}
+
+/** Records a plan review together with a block (reviewer BLOCKED, limit without arbiter, or planner BLOCKED). */
+export function recordPlanBlock(text, { decision, reply, project = null, today, kind, summary = null }) {
+  const { handoff } = decision;
+  const task = appendReview(edit(text), { decision, reply, phase: "plan" });
+  if (summary) addWork(task, { handoff, summary, route: project?.planner, role: "planner" });
+  const name = reviewName(decision, "plan");
+  let blocker;
+  let action;
+  if (kind === "block") {
+    blocker = `- The plan review of ${handoff} returned BLOCKED. Its entry in \`## Review\` says what it needs.`;
+    action = `The human resolves what blocks the plan review of ${handoff} and issues a new handoff.`;
+  } else if (kind === "limit") {
+    blocker = `- P${name.slice(1)} requested changes. No other plan review fits in the limit${project?.arbiter ? "" : ", and no plan arbiter is bound"}.`;
+    action = `The human decides how the task goes on after ${name}.`;
+  } else {
+    blocker = nested(`The planner did not finish the plan corrections of ${handoff}:`, summary.blocker).trimEnd();
+    action = `The human decides what blocks the plan corrections of ${handoff} and issues a new handoff.`;
+  }
+  return task
+    .fields({ phase: "planning", current_role: "planner", updated_at: today, handoff_id: handoff, ...BLOCKED })
+    .block(blocker)
+    .replace("Next Action", action)
+    .replace("Next Handoff", CLEAR)
+    .done();
+}
+
+/** Records a plan review, the four-section planner edits, the planner's work/evidence, and the next plan review handoff in one write. */
+export function recordPlanCorrection(copiedText, { decision, reply, summary, project, taskPath, today }) {
+  const { handoff, nextHandoff } = decision;
+  const task = appendReview(edit(copiedText), { decision, reply, phase: "plan" });
+  return addWork(task, { handoff, summary, route: project?.planner, role: "planner" })
+    .fields({ status: "active", phase: "planning", task_type: "planning", current_role: "planner", next_role: "reviewer", updated_at: today, handoff_id: handoff, next_handoff_id: nextHandoff })
+    .replace("Next Action", `The reviewer reviews the plan again (${nextHandoff}), after the corrections of ${handoff}.`)
+    .replace("Next Handoff", reviewEnvelope(project, { taskPath, handoff: nextHandoff, reviewed: handoff, phase: "plan" }))
+    .done();
+}
+
+const correctionsOf = (decision) =>
+  `The implementer corrects the blocking findings of ${reviewName(decision)}, which its entry in \`## Review\` holds, and runs the repository's checks. It is done when each one is resolved, with Work Completed and Evidence updated and the handoff of the next review, ${decision.nextHandoff}, issued.`;
 
 /** The write that ends a correction: its work, its evidence and the handoff of the next review. */
 export function issueReview(text, { decision, summary, project, taskPath, today }) {
   const { handoff, nextHandoff } = decision;
-  return addWork(edit(text), { decision, summary, project })
+  return addWork(edit(text), { handoff, summary, route: project?.implementer, role: "implementer" })
     .fields({ status: "active", phase: "reviewing", current_role: "implementer", next_role: "reviewer", updated_at: today, next_handoff_id: nextHandoff })
     .replace("Next Action", `The reviewer reviews the implementation again (${nextHandoff}), after the corrections of ${handoff}.`)
     .replace("Next Handoff", reviewEnvelope(project, { taskPath, handoff: nextHandoff, reviewed: handoff }))
@@ -234,7 +379,7 @@ export function blockCorrection(text, { decision, summary, reason, project, toda
   const { handoff } = decision;
   const alive = stopped && !stopped.confirmed ? ", and the end of the implementer's agent could not be confirmed" : "";
   const also = stopped ? `\n- The workflow also stopped (${stopped.code})${alive}: ${oneLine(stopped.reason)}` : "";
-  return addWork(edit(text), { decision, summary, project })
+  return addWork(edit(text), { handoff, summary, route: project?.implementer, role: "implementer" })
     .fields({ current_role: "implementer", updated_at: today, ...BLOCKED })
     .block(`${nested(`The implementer did not finish the corrections of ${handoff}:`, reason).trimEnd()}${also}`)
     .replace("Next Action", `The human decides how the corrections of ${handoff} go on. The code may have a part of them.`)

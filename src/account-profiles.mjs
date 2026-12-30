@@ -1,26 +1,16 @@
 // Reads the machine's account profile registry, resolves the required provider instances, and
 // stores the task's immutable profile binding and the run's verified profile details.
 
-import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 
 import { createWhole } from "./replies.mjs";
 import { replaceFile } from "./task-store.mjs";
 
-export const REQUIRED_HOSTS = ["Codex", "Claude Code"];
 export const IMPLEMENTATION_BINDINGS = ["reviewer.implementation", "implementer"];
 export const IMPLICIT_DEFAULT = "personal";
-const LEGACY_VERSION = 1;
 const RECORD_VERSION = 2;
-// "project" is retained only for reading NNNN-run.json files saved before the project-default level was removed.
-const READABLE_RUN_SOURCES = ["table", "machine", "machine-implicit", "project"];
-const HASH = /^[0-9a-f]{64}$/;
-
-const DEFAULT_ROUTES = [
-  { binding: "reviewer.implementation", host: "Codex" },
-  { binding: "implementer", host: "Claude Code" },
-];
+const READABLE_RUN_SOURCES = ["table", "machine", "machine-implicit"];
 
 const isPlainObject = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
 const isExactName = (value) => typeof value === "string" && value.trim() !== "" && value.trim() === value;
@@ -130,10 +120,6 @@ export async function readAccountProfiles(file) {
   }
 }
 
-/** Stable SHA-256 digest of the legacy ordered host/instanceId pairs (Codex first, Claude Code second). */
-export const profileDigest = (instances) =>
-  createHash("sha256").update(JSON.stringify(REQUIRED_HOSTS.map((host) => [host, instances[host]]))).digest("hex");
-
 export const formatSource = (source) => (source === "machine-implicit" ? "machine (implicit default)" : source);
 export const formatProfileNote = (profile) =>
   profile ? `Account profile: ${profile.alias} (source: ${formatSource(profile.source)}).` : "Account profile: no profile selected.";
@@ -146,7 +132,7 @@ export const describeSource = (source) =>
   })[source];
 
 /** Resolves the selected account profile and the active routes' provider instance IDs without fallback. */
-export function resolveProfile({ tableProfile, registryResult, routes = DEFAULT_ROUTES }) {
+export function resolveProfile({ tableProfile, registryResult, routes }) {
   if (!registryResult?.ok) {
     return { ok: false, code: "account-profile", reason: registryResult?.reason ?? "The account profiles registry cannot be read." };
   }
@@ -188,7 +174,7 @@ export function resolveProfile({ tableProfile, registryResult, routes = DEFAULT_
   return { ok: true, profile: { alias, source }, instances, bindings };
 }
 
-/** Parses and validates a version 1 or version 2 task account profile record. */
+/** Parses and validates a version 2 task account profile record. */
 export function parseProfileRecord(text) {
   let parsed;
   try {
@@ -201,19 +187,6 @@ export function parseProfileRecord(text) {
   }
   if (!isPlainObject(parsed)) {
     return { status: "invalid", reason: "The task's account profile record is missing required fields or is not valid." };
-  }
-
-  if (parsed.version === LEGACY_VERSION) {
-    if (
-      !hasExactKeys(parsed, ["version", "taskPath", "alias", "digest"]) ||
-      !isExactName(parsed.taskPath) ||
-      !isExactName(parsed.alias) ||
-      typeof parsed.digest !== "string" ||
-      !HASH.test(parsed.digest)
-    ) {
-      return { status: "invalid", reason: "The task's account profile record is missing required fields or is not valid." };
-    }
-    return { status: "valid", record: { version: LEGACY_VERSION, taskPath: parsed.taskPath, alias: parsed.alias, digest: parsed.digest } };
   }
 
   if (parsed.version === RECORD_VERSION) {
@@ -259,28 +232,13 @@ export async function readProfileRecord(file) {
   return parseProfileRecord(text);
 }
 
-/** Verifies an existing version 1 or version 2 record against the current task, alias and role bindings. */
+/** Verifies an existing version 2 record against the current task, alias and role bindings. */
 export function verifyProfileRecord(record, { taskPath, alias, source, bindings }) {
   if (record.taskPath !== taskPath) {
     return { ok: false, reason: `The task's account profile record belongs to "${record.taskPath}", not "${taskPath}".` };
   }
   if (record.alias !== alias) {
     return { ok: false, reason: `This task is bound to account profile "${record.alias}", not "${alias}" (from ${describeSource(source)}).` };
-  }
-  if (record.version === LEGACY_VERSION) {
-    const reviewer = bindings["reviewer.implementation"];
-    const implementer = bindings.implementer;
-    if (reviewer?.host !== "Codex" || implementer?.host !== "Claude Code") {
-      return {
-        ok: false,
-        reason: `This task has a version 1 account profile record bound to Codex ("reviewer.implementation") and Claude Code ("implementer"); it cannot be used with ${reviewer?.host} ("reviewer.implementation") and ${implementer?.host} ("implementer").`,
-      };
-    }
-    const digest = profileDigest({ Codex: reviewer.instanceId, "Claude Code": implementer.instanceId });
-    if (record.digest !== digest) {
-      return { ok: false, reason: `The required provider mappings for account profile "${record.alias}" changed since this task started.` };
-    }
-    return { ok: true };
   }
   if (record.version === RECORD_VERSION) {
     const saved = record.phases.implementation;
@@ -302,13 +260,12 @@ export function verifyProfileRecord(record, { taskPath, alias, source, bindings 
   return { ok: false, reason: "The task's account profile record is missing required fields or is not valid." };
 }
 
-/** Extracts the bound implementer host and (when stored) instanceId from a valid record. */
+/** Extracts the bound implementer host and instanceId from a valid record. */
 export function boundImplementerFromRecord(record) {
   if (record?.version === RECORD_VERSION) {
     const { host, instanceId } = record.phases.implementation.implementer;
     return { host, instanceId };
   }
-  if (record?.version === LEGACY_VERSION) return { host: "Claude Code", instanceId: null };
   return { host: null, instanceId: null };
 }
 

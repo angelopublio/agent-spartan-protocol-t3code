@@ -11,7 +11,6 @@ const BINDINGS = [
 ];
 
 const COLUMNS = { binding: "binding", host: "host", accountProfile: "account profile", model: "model", effort: "effort" };
-const OBSOLETE_COLUMN = "client context";
 
 /**
  * The whole table is validated, not only the requested row. When several checks
@@ -23,12 +22,6 @@ const OBSOLETE_COLUMN = "client context";
  *   | { ok: false, reason: string, message: string }}
  */
 export function checkRoute(tableText, request) {
-  if (request !== null && typeof request === "object" && Object.hasOwn(request, "context")) {
-    return stop(
-      "context-unsupported",
-      'The "context" option is no longer supported; remove it and read "accountProfile" from the returned route instead.',
-    );
-  }
   const { binding } = request ?? {};
 
   if (isBlank(binding)) return stop("binding-missing", "No role binding was requested.");
@@ -162,11 +155,6 @@ function columnNames(table) {
 
 function findTableProblem(table) {
   const names = columnNames(table);
-  if (names.includes(OBSOLETE_COLUMN)) {
-    return names.includes(COLUMNS.accountProfile)
-      ? 'The table has both "Account profile" and the obsolete "Client context" column; remove the "Client context" column.'
-      : 'The table uses the obsolete "Client context" column; rename it to "Account profile".';
-  }
   for (const column of Object.values(COLUMNS)) {
     const count = names.filter((name) => name === column).length;
     if (count === 0) return `The table has no "${column}" column.`;

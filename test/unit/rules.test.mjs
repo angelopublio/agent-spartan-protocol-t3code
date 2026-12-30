@@ -206,7 +206,6 @@ test("the pending handoff must agree with the frontmatter, the task and the tabl
 
 test("only Codex reviews and only Claude Code implements", () => {
   assert.equal(readProject(agentsFile({ reviewer: "Claude Code | example | claude-opus-5 | high" })).stop.code, "route");
-  assert.equal(readProject(agentsFile().replace("Account profile", "Client context")).stop.code, "route");
   assert.equal(readProject("# Nothing").stop.code, "route");
 });
 
@@ -259,8 +258,8 @@ test("a new run with a limit change needs the confirmation of the latest limit",
   const first = "- Implementation review limit: 4 (source: human override, policy: review-v1)";
   stops(next({ limits: [first] }), "confirmation");
   does(next({ limits: [first] }, { confirmed: 4 }), { limit: 4 });
-  // The plan's own change asks for the confirmation as well.
-  stops(next({ limits: [limitChange(3, 4, 2).replace("Implementation", "Plan")] }), "confirmation");
+  // A plan limit change does not block an implementation run (each phase confirms its own limits).
+  does(next({ limits: [limitChange(3, 4, 2).replace("Implementation", "Plan")] }), { action: "review", number: 1, limit: 3 });
 });
 
 test("the confirmation comes before a stored reply", () => {

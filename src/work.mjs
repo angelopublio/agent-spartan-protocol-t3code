@@ -2,7 +2,7 @@
 // `{ stop }` ends the run, and `{ interrupted }` means that T3 Code went down during the stage.
 
 import { createHash } from "node:crypto";
-import { lstat, readFile } from "node:fs/promises";
+import { lstat, mkdir, readFile, realpath } from "node:fs/promises";
 import path from "node:path";
 
 import {
@@ -15,14 +15,14 @@ import {
   saveRunProfile,
   verifyProfileRecord,
 } from "./account-profiles.mjs";
-import { changedInCopy, changedParts, findCopyProblem, findNestedRepository, git, gitSetting, PROJECT, readOriginal, readRefState, realFolder } from "./checkout.mjs";
+import { changedInCopy, changedParts, checkCopyFolder, copiedTaskFile, findCopyProblem, findNestedRepository, git, gitSetting, makeCopy, PROJECT, projectHashFromCommonDir, readOriginal, readRefState, realFolder } from "./checkout.mjs";
 import { hostDescriptor } from "./hosts.mjs";
-import { checkReply, keepRefusedReply, listReplies, namesIn, readSummary, storeReply } from "./replies.mjs";
-import { checkClosed, decide, ENDS, findGap, findMissing, findUnconfirmedLimit, foreignState, isSaved, LEFT, limitRecords, readProject, tellsRound } from "./rules.mjs";
+import { checkReply, keepRefusedPlanReply, keepRefusedReply, listPlanReplies, listReplies, namesIn, readSummary, storePlanReply, storeReply } from "./replies.mjs";
+import { checkClosed, decide, decidePlan, ENDS, findGap, findMissing, findUnconfirmedLimit, foreignState, isSaved, LEFT, limitRecords, readProject, tellsRound } from "./rules.mjs";
 import { stop } from "./stops.mjs";
 import { isOnlyLaterLimitChange, isSuggestion, parseTask, readReviewCycles, sectionText } from "./task-file.mjs";
 import { commit, hashOf, placeOfState, readState } from "./task-store.mjs";
-import { blockCorrection, issueReview, readOwnStop, recordReview, resumeCorrection, stopCorrection } from "./task-text.mjs";
+import { blockCorrection, checkPlanEdits, issueReview, readOwnStop, recordPlanApproval, recordPlanArbitration, recordPlanBlock, recordPlanCorrection, recordReview, resumeCorrection, stopCorrection } from "./task-text.mjs";
 
 const TASKS = "spartan/tasks";
 const NOTICE = "Asking about each action:";
@@ -47,6 +47,49 @@ export function restartStop(problem, { afterCrash }) {
   return stop("settings", `${problem} ${why} ${how}${earlier}`);
 }
 
+async function resolveExistingPath(target) {
+  const tail = [];
+  let current = path.resolve(target);
+  while (true) {
+    const real = await realpath(current).catch(() => null);
+    if (real !== null) return tail.length === 0 ? real : path.join(real, ...tail);
+    const parent = path.dirname(current);
+    if (parent === current) return target;
+    tail.unshift(path.basename(current));
+    current = parent;
+  }
+}
+
+const shellQuote = (text) => (/^[\w./-]+$/.test(text) ? text : `'${text.replaceAll("'", "'\\''")}'`);
+
+/** Registers the project's review copy in T3 Code before a run's first copy. */
+export async function registerCopy(setup, host) {
+  const title = `${setup.projectName} (review copy)`;
+  try {
+    await host.addProject(setup.command, setup.copy, title);
+    return { registered: true };
+  } catch (error) {
+    const output = [error?.stderr, error?.stdout, error?.message].filter((one) => typeof one === "string" && one.trim() !== "").join("\n");
+    if (output.includes("An active project already exists")) return { registered: true };
+    const cmd = `${shellQuote(setup.command)} project add ${shellQuote(setup.copy)} --title ${shellQuote(title)}`;
+    const detail = (typeof error?.stderr === "string" && error.stderr.trim()) || error?.message || String(error);
+    return stop("copy", `The review copy could not be registered in T3 Code: ${detail.trim()} Command: ${cmd}`);
+  }
+}
+
+/** Validates, registers (when needed), and populates the disposable copy for a stage. */
+export async function prepareCopy({ setup, server, register }, host) {
+  const interrupted = findInterruption(server, host);
+  if (interrupted) return interrupted;
+  await checkCopyFolder(setup.copy, setup.projectHash);
+  if (register) {
+    const registered = await registerCopy(setup, host);
+    if (registered.stop) return registered;
+  }
+  const turned = await makeCopy({ repository: setup.repository, copy: setup.copy, projectHash: setup.projectHash, taskFile: setup.taskFile, taskPath: setup.taskPath });
+  return { turned, copiedTask: await copiedTaskFile(setup.copy, setup.taskPath) };
+}
+
 /** Reads the input and the local settings. Nothing here depends on the state of the task. */
 export async function prepare({ repository: given, task }, host) {
   if (!/^\d{4}$/.test(task)) return stop("settings", `The task "${task}" is not a four-digit number.`);
@@ -58,49 +101,77 @@ export async function prepare({ repository: given, task }, host) {
   const nested = await findNestedRepository(repository);
   if (nested) return stop("settings", `The checkout holds another repository, ${nested}, which is not supported.`);
 
-  const settings = {};
-  for (const name of ["opsRoot", "t3ReviewCopies"]) {
-    settings[name] = await gitSetting(repository, `spartan.${name}`);
-    if (settings[name] === null) return stop("settings", `The local Git setting \`spartan.${name}\` is not set.`);
-  }
+  const opsSetting = await gitSetting(repository, "spartan.opsRoot");
+  if (opsSetting === null) return stop("settings", "The local Git setting `spartan.opsRoot` is not set.");
   // A relative path would be read from the folder of the T3 Code server.
   const command = (await gitSetting(repository, "spartan.t3Command")) ?? "t3";
-  const paths = { opsRoot: settings.opsRoot, t3ReviewCopies: settings.t3ReviewCopies, ...(command.includes("/") ? { t3Command: command } : {}) };
+  const paths = { opsRoot: opsSetting, ...(command.includes("/") ? { t3Command: command } : {}) };
   for (const [name, value] of Object.entries(paths)) {
     if (!path.isAbsolute(value)) return stop("settings", `The local Git setting \`spartan.${name}\` is "${value}"; expected an absolute path${name === "t3Command" ? " or a name without a folder" : ""}.`);
   }
-  const opsRoot = await realFolder(settings.opsRoot);
+  const opsRoot = await realFolder(opsSetting);
   if (opsRoot === repository || opsRoot.startsWith(`${repository}/`) || repository.startsWith(`${opsRoot}/`)) {
     return stop("settings", "The operations root and the code repository must be outside each other.");
   }
-  const copy = await realFolder(path.join(settings.t3ReviewCopies, "review-1"));
-  const problem = findCopyProblem(copy, { repository, opsRoot, temporaryFolders: await host.temporaryFolders() });
+
+  // Worktrees share their refs, so they also share the queue and the review copy folder.
+  const shared = await realFolder(path.resolve(repository, (await git(repository, "rev-parse", "--git-common-dir")).trimEnd()));
+  const hash = projectHashFromCommonDir(shared);
+  const projectName = path.basename(shared) === ".git" ? path.basename(path.dirname(shared)) : path.basename(shared).replace(/\.git$/, "") || path.basename(repository);
+  const copiesParent = await host.reviewCopiesFolder();
+  if (!path.isAbsolute(copiesParent)) return stop("settings", `The review copies folder "${copiesParent}" is not an absolute path.`);
+  const copyTarget = path.join(await resolveExistingPath(copiesParent), `${projectName}-${hash}`);
+  const problem = findCopyProblem(copyTarget, { repository, opsRoot });
   if (problem) return stop("settings", problem);
+  const existing = await lstat(copyTarget).catch((error) => (error.code === "ENOENT" ? null : Promise.reject(error)));
+  if (existing?.isSymbolicLink()) return stop("copy", `${copyTarget} is a symbolic link and cannot be used as a review copy.`);
+  if (existing && !existing.isDirectory()) return stop("copy", `${copyTarget} is not a folder.`);
+  if (!existing) await mkdir(copyTarget, { recursive: true });
+  const copy = await realFolder(copyTarget);
+  const realProblem = findCopyProblem(copy, { repository, opsRoot });
+  if (realProblem) return stop("settings", realProblem);
 
   const files = (await namesIn(path.join(opsRoot, TASKS))).filter((name) => name.startsWith(`${task}-`) && name.endsWith(".md"));
   if (files.length !== 1) return stop("settings", `The operations root has ${files.length} task files numbered ${task}; expected one.`);
   const taskPath = `${TASKS}/${files[0]}`;
   const taskFile = path.join(opsRoot, taskPath);
 
-  // Worktrees share their refs, so they also share the place in the queue.
-  const shared = await realFolder(path.resolve(repository, (await git(repository, "rev-parse", "--git-common-dir")).trimEnd()));
   return {
     task,
     id: parseTask(await readFile(taskFile, "utf8")).meta.id?.trim() || null,
     repository,
+    opsRoot,
+    projectName,
+    projectHash: hash,
     taskPath,
     taskFile,
     repliesFolder: path.join(opsRoot, ".spartan-t3code", task),
+    planRepliesFolder: path.join(opsRoot, ".spartan-t3code", "plan", task),
     stateFile: path.join(opsRoot, ".spartan-t3code", `${task}-state.json`),
     profileFile: path.join(opsRoot, ".spartan-t3code", `${task}-account-profile.json`),
     runProfileFile: path.join(opsRoot, ".spartan-t3code", `${task}-run.json`),
     copy,
     command,
-    pool: `spartan ${createHash("sha256").update(shared).digest("hex").slice(0, 12)}`,
+    pool: `spartan ${hash}`,
   };
 }
 
 const holdProfileStop = (stopped) => ({ stop: { ...stopped.stop, held: true } });
+
+async function resolveProjectProfile(setup, phase, host) {
+  let agentsText;
+  try {
+    agentsText = await readFile(path.join(setup.repository, "AGENTS.md"), "utf8");
+  } catch (error) {
+    return stop("route", `\`AGENTS.md\` cannot be read (${error.code ?? "read error"}).`);
+  }
+  const project = readProject(agentsText, phase);
+  if (project.stop) return project;
+  const routes = [project.reviewer, phase === "plan" ? project.planner : project.implementer];
+  const resolved = resolveProfile({ tableProfile: project.accountProfile, registryResult: await host.accountProfiles(), routes });
+  if (!resolved.ok) return stop(resolved.code, resolved.reason);
+  return { project, profile: resolved.profile, instances: resolved.instances, bindings: resolved.bindings };
+}
 
 /**
  * Resolves `AGENTS.md`, the machine registry and the task's immutable profile record once at run
@@ -108,18 +179,8 @@ const holdProfileStop = (stopped) => ({ stop: { ...stopped.stop, held: true } })
  */
 export async function selectProfile({ setup, run, requireRecord = false, previous = null }, host) {
   const server = host.serverId();
-  let agentsText;
-  try {
-    agentsText = await readFile(path.join(setup.repository, "AGENTS.md"), "utf8");
-  } catch (error) {
-    return holdProfileStop(stop("route", `\`AGENTS.md\` cannot be read (${error.code ?? "read error"}).`));
-  }
-  const project = readProject(agentsText);
-  if (project.stop) return holdProfileStop(project);
-
-  const routes = [project.reviewer, project.implementer];
-  const resolved = resolveProfile({ tableProfile: project.accountProfile, registryResult: await host.accountProfiles(), routes });
-  if (!resolved.ok) return holdProfileStop(stop(resolved.code, resolved.reason));
+  const resolved = await resolveProjectProfile(setup, "implementation", host);
+  if (resolved.stop) return holdProfileStop(resolved);
 
   const stored = await readProfileRecord(setup.profileFile);
   if (stored.status === "invalid") return holdProfileStop(stop("account-profile-changed", stored.reason));
@@ -148,7 +209,7 @@ export async function selectProfile({ setup, run, requireRecord = false, previou
       );
       if (!verified.ok) return holdProfileStop(stop("account-profile-changed", verified.reason));
     }
-    return { project, profile: resolved.profile, instances: resolved.instances, bindings: resolved.bindings, recordExists: false, server };
+    return { ...resolved, recordExists: false, server };
   }
 
   const verified = verifyProfileRecord(stored.record, {
@@ -160,7 +221,7 @@ export async function selectProfile({ setup, run, requireRecord = false, previou
   if (!verified.ok) return holdProfileStop(stop("account-profile-changed", verified.reason));
 
   await saveRunProfile(setup.runProfileFile, { runId: run, alias: resolved.profile.alias, source: resolved.profile.source });
-  return { project, profile: resolved.profile, instances: resolved.instances, bindings: resolved.bindings, recordExists: true, server };
+  return { ...resolved, recordExists: true, server };
 }
 
 /** Reads the bound implementer host and (when available) instanceId from the task's profile record. */
@@ -451,9 +512,12 @@ export async function leaveHalfway({ setup, found, stopped: { code, reason }, co
   return { ...((await write(setup, { handoff, before: text, after, state }, host)) ?? { left: kind }), gap: untold };
 }
 
+export const describeConversation = ({ title, threadId }) =>
+  `"${title}" (${threadId ? `thread ${threadId}` : "its thread was not seen yet"})`;
+
 /** What the human must know of an agent that T3 Code interrupted: its answer, if any, was not used. */
-export const tellUnread = ({ title, threadId }) =>
-  `Read its conversation in T3 Code first, "${title}" (${threadId ? `thread ${threadId}` : "its thread was not seen yet"}): the agent may have answered, even BLOCKED, and the workflow did not use that.`;
+export const tellUnread = (seen) =>
+  `Read its conversation in T3 Code first, ${describeConversation(seen)}: the agent may have answered, even BLOCKED, and the workflow did not use that.`;
 
 // What the implementer answered at the end of a correction, and whether it leaves it unfinished.
 function readAnswer(reply, handoff) {
@@ -535,8 +599,38 @@ async function changedByReview(setup, { original, decision, project }) {
   return changedParts(allowed ? { ...original, task: now.task } : original, now);
 }
 
+async function findCopiedTaskProblem(copiedTask, expectedText) {
+  const stat = await lstat(copiedTask).catch(() => null);
+  if (!stat) return "The copied task file is missing in the reviewer's copy.";
+  if (!stat.isFile()) return "The copied task is not a regular file in the reviewer's copy.";
+  return (await readFile(copiedTask, "utf8")) === expectedText ? null : "The copied task file changed in the reviewer's copy.";
+}
+
+async function validateAndStoreReview({ setup, decided, copy, copiedTask, turned, reply, attempts, parts, keepRefused, store }) {
+  const { handoff } = decided.decision;
+  const refuse = async (code, reason) => {
+    const kept = await keepRefused(handoff, reply);
+    const file = typeof kept === "string" ? kept : kept.file;
+    return {
+      ...stop(code, `${reason} The reply was not used and is kept in ${file}.`, { handoff }),
+      ...(typeof kept === "object" && kept.created ? { keptReply: path.basename(file) } : {}),
+    };
+  };
+  const changed = parts.length > 0 ? `The original changed during the review: ${parts.join(", ")}.` : "";
+  if (attempts > 1) return refuse("second-try", `The reviewer's turn died, and the reply came from a second try that T3 Code made by itself. ${changed}`.trim());
+  if (changed) return refuse("original-changed", changed);
+  const files = await changedInCopy(setup.repository, copy, turned);
+  if (files.length > 0) return refuse("copy-changed", `Files under review changed in the reviewer's copy: ${files.slice(0, 10).join(", ")}.`);
+  const taskProblem = await findCopiedTaskProblem(copiedTask, decided.original.task);
+  if (taskProblem) return refuse("copy-changed", taskProblem);
+  const checked = checkReply(reply, { handoff, route: decided.project.reviewer });
+  if (!checked.ok) return refuse("reply-refused", checked.reason);
+  if (!(await store(handoff, reply))) return refuse("state", `Another reply is already stored for ${handoff}.`);
+  return { outcome: "stored" };
+}
+
 /** The checks that end a review. Only a reply that passes all of them is stored. */
-export async function checkReview({ setup, decided, server, copy, turned, reply, attempts }, host) {
+export async function checkReview({ setup, decided, server, copy, copiedTask, turned, reply, attempts }, host) {
   const { handoff } = decided.decision;
   const interrupted = findInterruption(server, host);
   if (interrupted) {
@@ -544,21 +638,18 @@ export async function checkReview({ setup, decided, server, copy, turned, reply,
     const stored = (await listReplies(setup.repliesFolder)).find((one) => one.handoff === handoff);
     return stored?.text === reply ? { outcome: "stored" } : interrupted;
   }
-  const refuse = async (code, reason) => {
-    const kept = await keepRefusedReply(setup.repliesFolder, handoff, reply);
-    return stop(code, `${reason} The reply was not used and is kept in ${kept}.`, { handoff });
-  };
-
-  const parts = await changedByReview(setup, decided);
-  const changed = parts.length > 0 ? `The original changed during the review: ${parts.join(", ")}.` : "";
-  if (attempts > 1) return refuse("second-try", `The reviewer's turn died, and the reply came from a second try that T3 Code made by itself. ${changed}`.trim());
-  if (changed) return refuse("original-changed", changed);
-  const files = await changedInCopy(setup.repository, copy, turned);
-  if (files.length > 0) return refuse("copy-changed", `Files under review changed in the reviewer's copy: ${files.slice(0, 10).join(", ")}.`);
-  const checked = checkReply(reply, { handoff, route: decided.project.reviewer });
-  if (!checked.ok) return refuse("reply-refused", checked.reason);
-  if (!(await storeReply(setup.repliesFolder, handoff, reply))) return refuse("state", `Another reply is already stored for ${handoff}.`);
-  return { outcome: "stored" };
+  return validateAndStoreReview({
+    setup,
+    decided,
+    copy,
+    copiedTask,
+    turned,
+    reply,
+    attempts,
+    parts: await changedByReview(setup, decided),
+    keepRefused: (id, text) => keepRefusedReply(setup.repliesFolder, id, text),
+    store: (id, text) => storeReply(setup.repliesFolder, id, text),
+  });
 }
 
 // The implementer's round began with the project that was kept with it, also when another run began it.
@@ -675,8 +766,9 @@ const firstThread = (run, step) => `workflow:${createHash("sha256").update(`${ru
 // Classifies `t3 thread settle` errors from T3 Code 0.1.18 (`orchestrationV2.dispatch.threadMutation`):
 // transient turn-ending refusal ("ending"), explicit background-work or unclassified refusal ("unconfirmed"),
 // or known ordinary refusal / command failure ("ordinary", where `findSurvivor` still decides).
-function classifySettleError(error) {
-  const text = `${error?.message ?? error ?? ""}\n${error?.stderr ?? ""}`;
+export function classifySettleError(error) {
+  const stderr = typeof error?.stderr === "string" && error.stderr.trim() !== "" ? error.stderr : null;
+  const text = stderr ?? String(error?.message ?? error ?? "");
   if (/\bis still running\.\s*Stop it before settling\b/i.test(text)) return "ending";
   if (/\bbackground\b/i.test(text)) return "unconfirmed";
   if (/\b(is waiting on an approval or question|has a queued message|is archived|is deleted|received another run before settlement)\b/i.test(text)) {
@@ -688,7 +780,7 @@ function classifySettleError(error) {
     (error?.killed === true ||
       ["ENOENT", "ETIMEDOUT", "ECONNREFUSED"].includes(error?.code) ||
       error?.name === "SyntaxError" ||
-      /\b(exited with code|timed out|ENOENT|ECONNREFUSED|unreachable|not running|JSON)\b/i.test(text))
+      /\b(exited with code|timed out|ENOENT|ECONNREFUSED|unreachable|not running)\b/i.test(text))
   ) {
     return "ordinary";
   }
@@ -873,4 +965,208 @@ export async function confirmEnd(
   } catch (error) {
     return result({ reason: `The end could not be checked: ${error?.message ?? error}` });
   }
+}
+
+// --- Plan review workflow steps (no kept state file, no persisted profile record) ---
+
+/** Resolves `AGENTS.md` and the machine registry once at entry for `spartan-plan-review`. */
+export async function selectPlanProfile({ setup, server }, host) {
+  const interrupted = findInterruption(server, host);
+  if (interrupted) return interrupted;
+  const resolved = await resolveProjectProfile(setup, "plan", host);
+  return resolved.stop ? resolved : { ...resolved, server };
+}
+
+const readPlanOriginal = (setup, ignoreReplies = []) =>
+  readOriginal({ repository: setup.repository, taskFile: setup.taskFile, repliesFolder: setup.planRepliesFolder, ignoreReplies });
+
+/** Decides the next step of a plan review run. Stops with `{ interrupted }` if T3 Code restarted. */
+export async function decideNextPlan({ setup, confirmedLimit, startLimits, selection, server }, host) {
+  const interrupted = findInterruption(server, host);
+  if (interrupted) return interrupted;
+  const original = await readPlanOriginal(setup);
+  const decision = decidePlan({
+    text: original.task,
+    taskPath: setup.taskPath,
+    replies: await listPlanReplies(setup.planRepliesFolder),
+    project: selection.project,
+    confirmedLimit,
+    startLimits,
+  });
+  if (decision.stop) return decision;
+  return {
+    decision,
+    project: selection.project,
+    original,
+    limits: limitRecords(original.task, "plan"),
+    server,
+    today: dayOf(host.now()),
+  };
+}
+
+/** Checks a plan reviewer's reply strictly against the original and the copy, and stores it with the reviewed task hash and effective limit. */
+export async function checkPlanReview({ setup, decided, server, copy, copiedTask, turned, reply, attempts }, host) {
+  const interrupted = findInterruption(server, host);
+  if (interrupted) return interrupted;
+  const taskHash = hashOf(decided.original.task).slice(0, 12);
+  return validateAndStoreReview({
+    setup,
+    decided,
+    copy,
+    copiedTask,
+    turned,
+    reply,
+    attempts,
+    parts: changedParts(decided.original, await readPlanOriginal(setup)),
+    keepRefused: (id, text) => keepRefusedPlanReply(setup.planRepliesFolder, id, text),
+    store: (id, text) => storePlanReply(setup.planRepliesFolder, id, taskHash, decided.decision.limit, text),
+  });
+}
+
+/** Applies a terminal plan outcome (`approve`, `arbitrate`, `limit`, or `block`) in one atomic write. */
+export async function applyPlanOutcome({ setup, decided, server }, host) {
+  const interrupted = findInterruption(server, host);
+  if (interrupted) return interrupted;
+  const { decision, project, original, today } = decided;
+  const { action, handoff, nextHandoff, number, limit, reply } = decision;
+  const now = await readPlanOriginal(setup);
+  if (now.task !== original.task) return taskChanged(handoff);
+  const changed = changedParts(original, now);
+  if (changed.length > 0) return stop("original-changed", `The original changed before the plan review was recorded: ${changed.join(", ")}.`, { handoff });
+
+  let after;
+  if (action === "approve") after = recordPlanApproval(original.task, { decision, reply, project, taskPath: setup.taskPath, today });
+  else if (action === "arbitrate") after = recordPlanArbitration(original.task, { decision, reply, project, taskPath: setup.taskPath, today });
+  else after = recordPlanBlock(original.task, { decision, reply, project, today, kind: action });
+
+  const broken = findBroken(after, handoff);
+  if (broken) return broken;
+  if (!(await host.replaceFile(setup.taskFile, after, original.task))) return taskChanged(handoff);
+
+  if (action === "approve") return { outcome: "approved" };
+  if (action === "block") return stop("blocked", "The plan reviewer returned BLOCKED. It is recorded and not counted.", { handoff });
+  if (action === "arbitrate") {
+    return stop(
+      "limit-reached",
+      `Plan review ${number} of ${limit} requested changes. It is recorded, and the arbiter handoff ${nextHandoff} is issued for ${project.arbiter.host}.`,
+      { handoff, arbiter: true },
+    );
+  }
+  return stop(
+    "limit-reached",
+    `Plan review ${number} of ${limit} requested changes, it is recorded, and no other plan review fits. The task is blocked for the human.`,
+    { handoff },
+  );
+}
+
+/** Validates and adopts a planner correction (or records a valid planner BLOCKED) in one atomic write. */
+export async function checkPlanCorrection({ setup, decided, server, copy, copiedTask, turned, reply, attempts }, host) {
+  const interrupted = findInterruption(server, host);
+  if (interrupted) return interrupted;
+  const { decision, project, original, today } = decided;
+  const { handoff } = decision;
+
+  // Adoption rule 1 applies before second-try, DONE and BLOCKED: original and copy reviewed files must be unchanged.
+  const now = await readPlanOriginal(setup);
+  const changed = changedParts(original, now);
+  const changedNote = changed.length > 0 ? `The original changed during the plan correction: ${changed.join(", ")}.` : "";
+  if (attempts > 1) {
+    return stop("second-try", `The planner's turn died, and T3 Code made a second try by itself. ${changedNote}`.trim(), { handoff });
+  }
+  if (changedNote) return stop("original-changed", changedNote, { handoff });
+  const files = await changedInCopy(setup.repository, copy, turned);
+  if (files.length > 0) return stop("copy-changed", `Files under review changed in the planner's copy: ${files.slice(0, 10).join(", ")}.`, { handoff });
+
+  const summary = readSummary(reply, handoff);
+  if (!summary.ok) return stop("unfinished", `The planner's summary is not valid. ${summary.reason}`, { handoff });
+
+  if (summary.result === "BLOCKED") {
+    const after = recordPlanBlock(original.task, { decision, reply: decision.reply, project, today, kind: "planner", summary });
+    const broken = findBroken(after, handoff);
+    if (broken) return broken;
+    if (!(await host.replaceFile(setup.taskFile, after, original.task))) return taskChanged(handoff);
+    return stop("blocked", `The planner did not finish the plan corrections, and the task is blocked. ${summary.blocker}`, { handoff });
+  }
+
+  // Adoption rule 2: the copied task is a regular file, and splicing its four sections into the original equals the copy.
+  const stat = await lstat(copiedTask).catch(() => null);
+  if (!stat) return stop("unfinished", "The copied task file is missing.", { handoff });
+  if (!stat.isFile()) return stop("unfinished", "The copied task is not a regular file.", { handoff });
+  const copiedText = await readFile(copiedTask, "utf8");
+  // Adoption rules 2 and 3.
+  const edited = checkPlanEdits(original.task, copiedText);
+  if (!edited.ok) return stop("unfinished", edited.reason, { handoff });
+
+  const after = recordPlanCorrection(copiedText, { decision, reply: decision.reply, summary, project, taskPath: setup.taskPath, today });
+  // Adoption rule 4: `decidePlan` verifies parse problems, limit conflicts, handoff checks and next review eligibility.
+  const entry = decidePlan({
+    text: after,
+    taskPath: setup.taskPath,
+    replies: [{ handoff, taskHash: hashOf(original.task).slice(0, 12), limit: decision.limit, text: decision.reply }],
+    project,
+    confirmedLimit: null,
+    startLimits: limitRecords(after, "plan"),
+  });
+  if (entry.stop || entry.action !== "review") {
+    return stop("unfinished", `The plan correction was not adopted because the resulting task would not be valid. ${entry.stop?.reason ?? "The resulting task does not pass entry checks."}`, { handoff });
+  }
+
+  if (!(await host.replaceFile(setup.taskFile, after, original.task))) return taskChanged(handoff);
+  return { outcome: "next" };
+}
+
+/** What the human reads when `spartan-plan-review` approves a plan. */
+export async function readPlanNotice({ setup, decided, server, profile = null }, host) {
+  const interrupted = findInterruption(server, host);
+  if (interrupted) return interrupted;
+  const { handoff, nextHandoff, number, limit, reply } = decided.decision;
+  const text = await readFile(setup.taskFile, "utf8");
+  const title = text.match(/^# (.+)$/m)?.[1].trim() ?? "";
+  const action = sectionText(text, "Next Action") || "The task names no next step.";
+  return [
+    `Task ${setup.task} plan is approved (${nextHandoff} ready for ${decided.project.implementer.host}): ${title}. ${sectionText(text, "Objective")}`,
+    formatProfileNote(profile),
+    `Next step: ${action}`,
+    `The reviewer, in the approval of ${handoff} (plan review ${number} of ${limit}): ${reply.split(/^SPARTAN-HANDOFF:/m)[0].trim()}`,
+  ]
+    .filter(Boolean)
+    .join("\n\n");
+}
+
+export const PLAN_UNCOMPARED = "The original repository, task and stored replies could not be compared with before the stage; look at the task and at the old conversation.";
+
+/**
+ * Single comparison with the original snapshot used by every unsuccessful exit of a plan stage
+ * (stop, interruption and cancellation). Never claims unchanged or unsaved without checking.
+ */
+export async function inspectPlanExit({ setup, original = null, handoff = null, stageKind = null, ignoreReplies = [] }) {
+  const result = (fields) => ({ compared: true, changed: [], unchanged: false, hasReply: false, ...fields });
+  const now = setup && original ? await readPlanOriginal(setup, ignoreReplies).catch(() => null) : null;
+  if (!now) return result({ compared: false, note: PLAN_UNCOMPARED });
+  const changed = changedParts(original, now);
+  const replies = handoff ? await listPlanReplies(setup.planRepliesFolder).catch(() => []) : [];
+  const hasReply = Boolean(handoff && replies.some((one) => !one.invalidName && one.handoff === handoff));
+  if (changed.length === 0) {
+    return result({
+      unchanged: true,
+      hasReply,
+      note: `The original repository, task and stored replies are unchanged${stageKind === "review" && !hasReply ? ", and no reply was stored" : ""}.`,
+    });
+  }
+  if (stageKind === "review" && hasReply && changedParts(original, now, [...PROJECT, "task"]).length === 0) {
+    return result({ changed, hasReply, note: `A reply for ${handoff} is already stored on disk; the original repository and task are unchanged.` });
+  }
+  if ((stageKind === "correct" || stageKind === "outcome") && handoff && changedParts(original, now, [...PROJECT, "replies"]).length === 0) {
+    const { problems, meta, entries } = parseTask(now.task);
+    if (problems.length === 0 && meta.handoff_id === handoff && entries.some((entry) => entry.handoff === handoff)) {
+      const detail =
+        meta.task_type === "implementation"
+          ? "The task file was already moved to implementation"
+          : meta.status === "blocked"
+            ? "The task file was already updated and is blocked"
+            : `The task file already records ${handoff} (next handoff ${meta.next_handoff_id})`;
+      return result({ changed, hasReply, note: `${detail}; look at the task and at the old conversation.` });
+    }
+  }
+  return result({ changed, hasReply, note: `The original changed: ${changed.join(", ")}. Look at the task and at the old conversation.` });
 }

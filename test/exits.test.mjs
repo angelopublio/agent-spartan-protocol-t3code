@@ -101,8 +101,8 @@ describe("a commit is told at every way out", { concurrency: 8 }, () => {
 
   it("a cancellation whose own checks cannot be made: that is told", async (t) => {
     for (const role of Object.keys(ROLES)) {
-      const noSetting = await leaves(t, role, async (request) => (await git(request.project.repository, "config", "--unset", "spartan.t3ReviewCopies"), cancels(request)));
-      assert.match(noSetting.said, /could not be checked: look at the task, at HEAD and at the refs\. .+spartan\.t3ReviewCopies/);
+      const noSetting = await leaves(t, role, async (request) => (await git(request.project.repository, "config", "--unset", "spartan.opsRoot"), cancels(request)));
+      assert.match(noSetting.said, /could not be checked: look at the task, at HEAD and at the refs\. .+spartan\.opsRoot/);
       assert.match(noSetting.said, /Account profile: example \(source: table\)\./);
       const noRead = await leaves(t, role, async (request) => (await rm(path.join(request.project.repository, ".git/HEAD")), cancels(request)));
       assert.match(noRead.said, /could not be checked: look at the task, at HEAD and at the refs\. Account profile: example \(source: table\)\.$/);

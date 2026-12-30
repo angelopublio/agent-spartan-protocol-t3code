@@ -14,6 +14,7 @@ import { createHost } from "../src/host.mjs";
 import { agentProcesses, findSurvivor, system } from "../src/processes.mjs";
 import { shortModel, threadTitle } from "../src/prompts.mjs";
 import { keepRefusedReply, storeReply } from "../src/replies.mjs";
+import { classifySettleError } from "../src/work.mjs";
 
 const SOURCE = fileURLToPath(new URL("../src/", import.meta.url));
 const temporary = async (t) => {
@@ -44,19 +45,26 @@ test("the workflow code has no timer, no Full access and no synchronous command"
 test("the host reads T3 Code's answers and reports a command that fails", async (t) => {
   const folder = await temporary(t);
   const command = path.join(folder, "t3");
+  const log = path.join(folder, "calls.log");
   await writeFile(
     command,
-    `#!/bin/sh\n[ "$3" = slow ] && { sleep 2; exit 0; }\n[ "$3" = missing ] && { echo "no such run" >&2; exit 1; }\nprintf '{"arguments":"%s"}' "$*"\n`,
+    `#!/bin/sh\n[ "$3" = slow ] && { sleep 2; exit 0; }\n[ "$3" = missing ] && { echo "no such run" >&2; exit 1; }\n[ "$1" = project ] && { printf '%s\n' "$*" >> ${JSON.stringify(log)}; exit 0; }\nprintf '{"arguments":"%s"}' "$*"\n`,
   );
   await chmod(command, 0o755);
   const host = createHost();
   assert.deepEqual(await host.showRun(command, "run-1"), { arguments: "workflow show run-1 --json" });
   assert.deepEqual(await host.showThread(command, "workflow:1"), { arguments: "thread show workflow:1 --json --messages 20" });
   assert.deepEqual(await host.settleThread(command, "workflow:1"), { arguments: "thread settle workflow:1 --json" });
+  await host.addProject(command, "/cache/my-app-1234", "my-app (review copy)");
+  assert.equal((await readFile(log, "utf8")).trim(), "project add /cache/my-app-1234 --title my-app (review copy)");
   await assert.rejects(host.settleThread(command, "slow", { timeout: 100 }));
   await assert.rejects(host.showRun(command, "missing"), /no such run/);
+  // A real execFile error with `--json` among its arguments and an unclassified refusal on stderr.
+  const settleError = await host.settleThread(command, "missing").catch((error) => error);
+  assert.match(settleError.message, /--json/);
+  assert.equal(classifySettleError(settleError), "unconfirmed");
   assert.equal(host.serverId(), createHost().serverId());
-  assert.ok((await host.temporaryFolders()).includes(await realpath(os.tmpdir())));
+  assert.equal(host.reviewCopiesFolder(), path.join(os.homedir(), ".cache", "spartan-t3code"));
 });
 
 test("an agent's processes are found by its thread, and their end is noticed", { skip: process.platform !== "darwin" && "only macOS is supported" }, async (t) => {

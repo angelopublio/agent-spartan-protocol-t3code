@@ -59,13 +59,6 @@ test("accepts backticks, other column orders, extra columns, CRLF and surroundin
   assert.deepEqual(check(text.replaceAll("\n", "\r\n")), { ok: true, route });
 });
 
-test("context-unsupported: rejects legacy context property even when it matches or is blank/undefined", () => {
-  for (const context of ["alpha", "other", "", "  ", undefined, null]) {
-    assertStop(checkRoute(VALID, { context, binding: "planner" }), "context-unsupported", "context", "remove");
-    assertStop(checkRoute(BLANK, { context, binding: "planner" }), "context-unsupported", "context", "remove");
-  }
-});
-
 test("binding-missing", () => {
   for (const binding of [undefined, null, "", "  "]) {
     assertStop(checkRoute(VALID, { binding }), "binding-missing");
@@ -93,20 +86,6 @@ test("table-missing", () => {
   ]) {
     assertStop(check(text), "table-missing");
   }
-});
-
-test("table-invalid: detects obsolete Client context header alone and alongside Account profile", () => {
-  const oldHeader = ["Binding", "Host", "Client context", "Model", "Effort"];
-  assertStop(check(section(table([ROWS.planner], oldHeader))), "table-invalid", "Client context", "rename", "Account profile");
-  const mixedCaseOld = ["Binding", "Host", "  `CLIENT CONTEXT`  ", "Model", "Effort"];
-  assertStop(check(section(table([ROWS.planner], mixedCaseOld))), "table-invalid", "Client context", "rename", "Account profile");
-
-  const bothHeaders = ["Binding", "Host", "Account profile", "Client context", "Model", "Effort"];
-  const bothRow = ["planner", "Host A", "alpha", "alpha", "model-a1", "high"];
-  assertStop(check(section(table([bothRow], bothHeaders))), "table-invalid", "Client context", "remove");
-
-  const extraColumnsOld = ["Notes", "Binding", "Host", "Client context", "Model", "Effort"];
-  assertStop(check(section(table([["note", ...ROWS.planner]], extraColumnsOld))), "table-invalid", "Client context", "rename");
 });
 
 test("table-invalid: more than one section", () => {
@@ -258,8 +237,6 @@ test("combined failures return the first reason in order, whatever the row order
 });
 
 test("request failures take their place before table validation", () => {
-  const broken = section(table([ROWS.implementer, ROWS.implementer]));
-  assertStop(checkRoute(broken, { context: "alpha", binding: "reviewer.impl" }), "context-unsupported");
   assertStop(checkRoute("", {}), "binding-missing");
   assertStop(check("", "reviewer.impl"), "binding-unknown");
 });

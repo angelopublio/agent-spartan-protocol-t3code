@@ -316,8 +316,8 @@ describe("a run that the human cancels between its first write and the start of 
 
   // How the look at the task after the cancellation fails, from the moment of the cancellation on.
   const FAILS = {
-    "the settings cannot be read any more": (host, project) => (host.temporaryFolders = async () => [project.folder]),
-    "its preparation throws": (host) => (host.temporaryFolders = async () => Promise.reject(new Error("The disk is gone."))),
+    "the settings cannot be read any more": (host, project) => (host.reviewCopiesFolder = async () => project.repository),
+    "its preparation throws": (host) => (host.reviewCopiesFolder = async () => Promise.reject(new Error("The disk is gone."))),
     "it throws later": (host) => {
       host.now = () => {
         throw new Error("The clock is gone.");
