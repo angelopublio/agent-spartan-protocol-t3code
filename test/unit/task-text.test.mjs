@@ -9,7 +9,7 @@ import { decide, readProject } from "../../src/rules.mjs";
 import { parseTask, sectionText } from "../../src/task-file.mjs";
 import { blockCorrection, issueReview, recordReview } from "../../src/task-text.mjs";
 import { summaryText } from "../support/agents.mjs";
-import { agentsFile, FREEZE, limitChange, replyText, TASK_PATH, taskText } from "../support/project.mjs";
+import { agentsFile, envelope, FREEZE, limitChange, replyText, TASK_PATH, taskText } from "../support/project.mjs";
 
 const project = readProject(agentsFile());
 const today = "2026-03-04";
@@ -63,10 +63,21 @@ test("CHANGES_REQUESTED: exactly these parts of the task change", () => {
   assert.equal(ask(after, { reply, by: "HX-004" }).action, "correct");
 });
 
+// It names the way with the bound arbiter, and what the text of the ruling may not have.
+const LIMIT_BLOCKER =
+  "- Implementation review 1 of 1 (HX-004) requested changes. No other review fits in the limit, and the workflow starts no arbiter. The human accepts the task, ends it or allows more reviews, or may ask the arbiter bound in `arbiter.implementation` by a direct request, read-only, for a ruling on the findings of the last review. Record the ruling below the last entry of `## Review`, under the heading `#### Arbitration ruling`, and the decision in `## Decisions`. Then clear the block and close the task by hand, or with an implementer that you start. No new run is needed. In `## Review`, no line of the ruling is a heading with one to three marks, and none starts with `Implementation review`, `Implementation arbitration`, `Plan review` or `Plan arbitration`, whatever Markdown marks come before those words.";
+
+test("a ruling below the last entry, under the heading that the blocker names, is read with no problem", () => {
+  const withRuling = (heading) => PLAIN.replace("\n## Notes for the human", `\n${heading}\n\nFinding 1 is a note.\n\n## Notes for the human`);
+  assert.ok(LIMIT_BLOCKER.includes("`#### Arbitration ruling`"));
+  assert.deepEqual(parseTask(withRuling("#### Arbitration ruling")).problems, []);
+  assert.equal(parseTask(withRuling("#### Implementation arbitration")).problems.length, 1);
+});
+
 test("BLOCKED and the limit: the task waits for the human, and names why", () => {
   const cases = [
     ["BLOCKED", PLAIN, "### Implementation review not counted, HX-004: BLOCKED", "- The implementation review of HX-004 returned BLOCKED. Its entry in `## Review` says what it needs.", "The human resolves what blocks the review of HX-004 and issues a new handoff.", LIMIT],
-    ["CHANGES_REQUESTED", change(PLAIN, ["policy: review-v1)\n\n## Work", `policy: review-v1)\n${ONLY_ONE}\n\n## Work`]), "### Implementation review 1 of 1, HX-004: CHANGES_REQUESTED", "- Implementation review 1 of 1 (HX-004) requested changes. No other review fits in the limit, and no arbiter is used for the implementation.", "The human decides how the task goes on after implementation review 1 of 1 (HX-004).", null],
+    ["CHANGES_REQUESTED", change(PLAIN, ["policy: review-v1)\n\n## Work", `policy: review-v1)\n${ONLY_ONE}\n\n## Work`]), "### Implementation review 1 of 1, HX-004: CHANGES_REQUESTED", LIMIT_BLOCKER, "The human decides how the task goes on after implementation review 1 of 1 (HX-004).", null],
   ];
   for (const [verdict, text, heading, blocker, next, limit] of cases) {
     const reply = replyText("HX-004", verdict);
@@ -165,6 +176,31 @@ test("the end of a correction, in each way: exactly these parts of the task chan
     blockCorrection(halfway, { decision: correction, summary, reason: summary.blocker, project, today: day }),
     change(halfway, NEW_WORK, NEW_EVIDENCE, ...blocked("- The implementer did not finish the corrections of HX-004:\n  An API is missing.", "The human decides how the corrections of HX-004 go on. The code may have a part of them.")),
   );
+});
+
+test("the end of the first implementation, in each way: exactly these parts of the task change", () => {
+  // The task as the approval of its plan leaves it, with the handoff that a person or the same run starts.
+  const handoff = envelope("HX-003", { role: "implementer", permission: "writable", host: "Claude Code" });
+  const waiting = change(taskText({ accepted: "HX-002", next: "HX-003", role: "implementer", handoff }), ["\nphase: reviewing ", "\nphase: implementing "], ["Review the implementation.\n\n## Next", "Implement the plan.\n\n## Next"]);
+  const decision = { action: "implement", handoff: "HX-003", nextHandoff: "HX-004" };
+  const read = (options) => readSummary(summaryText("HX-003", options), "HX-003");
+  const [, work, evidence] = [NEW_WORK, NEW_WORK, NEW_EVIDENCE].map((one) => one.map((text) => text.replace("Corrections of HX-004", "Implementation of HX-003")));
+  const dated = [["\nupdated_at: 2026-01-02\n", `\nupdated_at: ${today}\n`], ["\nhandoff_id: HX-002\n", "\nhandoff_id: HX-003\n"], work, evidence];
+
+  const issued = issueReview(waiting, { decision, summary: read(), project, taskPath: TASK_PATH, today });
+  const ready = [["\nphase: implementing ", "\nphase: reviewing "], ["\nnext_role: implementer\n", "\nnext_role: reviewer\n"], ["\nnext_handoff_id: HX-003\n", "\nnext_handoff_id: HX-004\n"]];
+  const next = ["Implement the plan.", "The reviewer reviews the implementation (HX-004), after the implementation of HX-003."];
+  assert.equal(issued, change(waiting, ...dated, ...ready, next, [ownBlocks(waiting), ownBlocks(issued)]));
+  const prompt = parseTask(issued).envelope.prompt.text;
+  assert.match(prompt, /^Act as reviewer\. Review the implementation against the task's plan and acceptance criteria\. Return exactly one APPROVED/m);
+  assert.doesNotMatch(prompt, /previous review|corrected|update the same task file/);
+  assert.deepEqual([ask(issued).action, ask(issued).handoff, ask(issued).number], ["review", "HX-004", 1]);
+
+  const summary = read({ result: "BLOCKED", blocker: "An API is missing." });
+  const waits = [["\nnext_handoff_id: HX-003\n", "\nnext_handoff_id: none\n"], ["\n## Blockers\n\nNone.\n", "\n## Blockers\n\n- The implementer did not finish the implementation of HX-003:\n  An API is missing.\n"]];
+  const clear = [ownBlocks(waiting), "\n## Next Handoff\n\nNo proposal is outstanding.\n"];
+  const blocked = blockCorrection(waiting, { decision, summary, reason: summary.blocker, project, today });
+  assert.equal(blocked, change(waiting, ...dated, ...WAITS, ...waits, ["Implement the plan.", "The human decides how the implementation of HX-003 goes on. The code may have a part of it."], clear));
 });
 
 test("a summary with any text is added below its own item, and the next review is exactly the next handoff", () => {

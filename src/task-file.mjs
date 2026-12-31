@@ -356,6 +356,10 @@ function readEnvelope(section) {
 
 export const isReviewHandoff = ({ meta }) => meta.next_handoff_id !== "none" && REVIEW_ROLES.includes(meta.next_role);
 
+/** Whether the task waits for its first implementation: its implementer handoff is pending, and it has no implementation entry. */
+export const awaitsImplementation = ({ meta, entries }) =>
+  isHandoffId(meta.next_handoff_id) && meta.next_role === "implementer" && meta.phase === "implementing" && !entries.some(({ phase }) => phase === "implementation");
+
 // A handoff that was already accepted must be gone from the whole file, whatever its section is called.
 function findConsumed({ meta, prompts }, taskPath) {
   const accepted = isHandoffId(meta.handoff_id) ? handoffNumber(meta.handoff_id) : 0;
@@ -429,6 +433,16 @@ export function readMidTaskChanges(agentsText) {
   const values = readSetting(agentsText, "Mid-task changes allowed");
   if (values.length === 0) return "none";
   return values.length === 1 && MID_TASK_CHANGES.includes(values[0]) ? values[0] : null;
+}
+
+/** Who starts the first implementation of a plan that a run approved: the same run, or a person. */
+export const IMPLEMENTATION_STARTS = ["automatic", "manual"];
+
+/** `Implementation start` from the same section: `manual` without a line, or null when it is not one of the values. */
+export function readImplementationStart(agentsText) {
+  const values = readSetting(agentsText, "Implementation start");
+  if (values.length === 0) return "manual";
+  return values.length === 1 && IMPLEMENTATION_STARTS.includes(values[0]) ? values[0] : null;
 }
 
 /** The limit of `phase` that applies to review `number`; null when it cannot be told. */

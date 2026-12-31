@@ -1,11 +1,12 @@
 // Stand-in agents. They know only what a real one would: the text of their brief and the files it
 // names. `on` lets a test add behavior at a named point, and every point is also a place where
-// the server can go down. The implementer is a `corrector` or, in the closing round, a `closer`.
+// the server can go down. The implementer is an `implementer` only in the first implementation, whose
+// brief names no review. Later it is a `corrector` or, in the closing round, a `closer`.
 
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 
-import { CORRECTED, envelope, writeWhole } from "./project.mjs";
+import { CORRECTED, envelope, FIRST, writeWhole } from "./project.mjs";
 
 /**
  * @param {object} options
@@ -19,13 +20,14 @@ export function standIns({ verdicts, body = "Findings of the review.", on = {}, 
   const left = [...verdicts];
   return async (options, api) => {
     const { brief } = options;
-    const role = options.runtimeMode !== "auto" ? "reviewer" : brief.includes("SPARTAN-RESULT") ? "corrector" : "closer";
+    const role = options.runtimeMode !== "auto" ? "reviewer" : !brief.includes("SPARTAN-RESULT") ? "closer" : /^Review: /m.test(brief) ? "corrector" : "implementer";
     const reach = async (point) => {
       const special = await on[`${role}: ${point}`]?.({ options, ...api });
       await api.at(point);
       return special;
     };
-    if (role === "corrector") return correct(options, api, reach);
+    if (role === "implementer") return changeCode(options, api, reach, FIRST, "implemented");
+    if (role === "corrector") return changeCode(options, api, reach, CORRECTED, "corrected");
     if (role === "closer") return closeTask(options, api, reach, close);
 
     const handoff = brief.match(/^SPARTAN-HANDOFF: (HX-\d+)$/m)[1];
@@ -49,15 +51,15 @@ async function review(options, api, reach, body, verdict) {
 
 const handoffIn = (brief) => brief.match(/^Handoff: (HX-\d+)$/m)[1];
 
-async function correct(options, api, reach) {
+async function changeCode(options, api, reach, code, end) {
   await reach("start");
   await api.wait();
-  await writeFile(path.join(options.project, "src/last-items.mjs"), CORRECTED);
-  const special = await reach("corrected");
+  await writeFile(path.join(options.project, "src/last-items.mjs"), code);
+  const special = await reach(end);
   return special ?? { outcome: "done", value: `The work is done.\n\n${summaryText(handoffIn(options.brief))}` };
 }
 
-/** The summary that ends a correction. */
+/** The summary that ends an implementation or a correction. */
 export const summaryText = (handoff, { result = "DONE", work = "- F1: a count of 0 returns an empty list.", evidence = "- `npm test`: 2 passed.", blocker = null } = {}) =>
   `SPARTAN-RESULT: ${result}
 SPARTAN-WORK-COMPLETED:

@@ -7,10 +7,12 @@ import { checkRoute } from "./route-check.mjs";
 import { stop } from "./stops.mjs";
 import {
   anotherReviewFits,
+  awaitsImplementation,
   countReviews,
   findHandoffProblem,
   findLeftover,
   findLimitConflicts,
+  IMPLEMENTATION_STARTS,
   isHandoffId,
   isReviewHandoff,
   latestLimit,
@@ -19,6 +21,7 @@ import {
   nextHandoffId,
   outline,
   parseTask,
+  readImplementationStart,
   readMidTaskChanges,
   readReviewCycles,
   reviewHeading,
@@ -48,14 +51,17 @@ export function readProject(agentsText, phase = "implementation") {
   if (!checked.ok) return stop("route", checked.reason);
   const common = { reviewer: checked.reviewer, accountProfile: reviewer.accountProfile, cycles: readReviewCycles(agentsText) };
   if (phase === "plan") {
-    return { phase: "plan", ...common, planner: checked.producer, implementer: routes.implementer, arbiter: arbiter.ok ? arbiter.route : null };
+    const start = readImplementationStart(agentsText);
+    if (start === null) return refuseLine("Implementation start", IMPLEMENTATION_STARTS);
+    return { phase: "plan", ...common, planner: checked.producer, implementer: routes.implementer, arbiter: arbiter.ok ? arbiter.route : null, start };
   }
   const changes = readMidTaskChanges(agentsText);
-  if (changes === null) {
-    return stop("route", `\`## Spartan tasks\` must have at most one line \`Mid-task changes allowed\`, with one of these values: ${MID_TASK_CHANGES.map((value) => `\`${value}\``).join(", ")}.`);
-  }
+  if (changes === null) return refuseLine("Mid-task changes allowed", MID_TASK_CHANGES);
   return { ...common, implementer: checked.producer, changes };
 }
+
+const refuseLine = (name, values) =>
+  stop("route", `\`## Spartan tasks\` must have at most one line \`${name}\`, with one of these values: ${values.map((value) => `\`${value}\``).join(", ")}.`);
 
 const describeStatus = ({ status }) => `The task's status is "${status}".${status === "blocked" ? " Its `## Blockers` says what it waits for." : ""}`;
 
@@ -88,8 +94,6 @@ export function decidePlan({ text, taskPath, replies, project, confirmedLimit = 
   const conflicts = findLimitConflicts(task, project.cycles, "plan");
   if (conflicts.length > 0) return halt("entries", conflicts.join(" "));
 
-  const approved = task.entries.find(({ phase, verdict }) => phase === "plan" && verdict === "APPROVED");
-  if (approved) return halt("state", `The plan is already approved in "${approved.heading}", so nothing is left for this workflow.`);
   const arbitrated = task.entries.find(({ kind, phase }) => kind === "arbitration" && phase === "plan");
   if (arbitrated) return halt("state", `The task already has "${arbitrated.heading}", so nothing is left for this workflow.`);
   const implEntry = task.entries.find(({ phase }) => phase === "implementation");
@@ -183,7 +187,9 @@ export function decide({ text, taskPath, replies, project, confirmedLimit, start
   if (meta.status !== "active") return halt("task", describeStatus(meta));
   if (meta.task_type !== "implementation") return halt("task", `The task's type is "${meta.task_type}".`);
 
-  if (startLimits === null) {
+  // No review follows before the first implementation is made, so its limits are looked at only after that.
+  const isWaiting = awaitsImplementation(task);
+  if (startLimits === null && !isWaiting) {
     const unconfirmed = findUnconfirmedLimit(task, project.cycles, confirmedLimit);
     if (unconfirmed) return halt("confirmation", unconfirmed);
   }
@@ -191,7 +197,7 @@ export function decide({ text, taskPath, replies, project, confirmedLimit, start
 
   const stray = findStrayReply(task, replies, handoff);
   if (stray) return halt("state", stray);
-  const conflicts = findLimitConflicts(task, project.cycles);
+  const conflicts = isWaiting ? [] : findLimitConflicts(task, project.cycles);
   if (conflicts.length > 0) return halt("entries", conflicts.join(" "));
 
   const entry = task.entries.find((candidate) => candidate.handoff === handoff) ?? null;
@@ -237,6 +243,9 @@ export function decide({ text, taskPath, replies, project, confirmedLimit, start
   }
 
   if (entry) return halt("state", `${handoff} is still pending and already has the entry "${entry.heading}".`);
+  if (isWaiting) {
+    return stop("unfinished", `The implementer handoff ${handoff} is still pending, and this run did not record the approval of the plan, so it starts no implementer and has nothing to review.`, { handoff, at: "implement" });
+  }
   if (!isReviewHandoff(task)) return halt("handoff", `The pending handoff ${handoff} is for "${meta.next_role}", not for a review.`);
   const problem = findHandoffProblem(task, { taskPath, host: project.reviewer.host, permission: "read-only" });
   if (problem) return halt("handoff", problem);

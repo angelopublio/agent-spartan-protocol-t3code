@@ -145,7 +145,7 @@ ${handoff}
 `;
 }
 
-const FIRST = `export const lastItems = (list, count) => list.slice(-count);\n`;
+export const FIRST = `export const lastItems = (list, count) => list.slice(-count);\n`;
 export const CORRECTED = `export const lastItems = (list, count) => (count === 0 ? [] : list.slice(-count));\n`;
 
 let template = null;

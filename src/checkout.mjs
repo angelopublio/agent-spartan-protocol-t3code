@@ -55,6 +55,12 @@ async function mapInBatches(items, change) {
 const listTracked = async (repository) => [...new Set(records(await git(repository, "ls-files", "-z")))];
 const listUntracked = async (repository) => records(await git(repository, "ls-files", "--others", "--exclude-standard", "-z"));
 
+/** The files that differ from `HEAD`, staged or not, and the untracked ones that Git does not ignore. */
+export async function listUncommitted(repository) {
+  const entries = records(await git(repository, "status", "--porcelain", "-z", "--untracked-files=all", "--no-renames"));
+  return entries.map((entry) => entry.slice(3));
+}
+
 // Content, kind and executable bit: what Git would see.
 async function fileState(folder, name) {
   const file = path.join(folder, name);
@@ -101,19 +107,23 @@ export async function findNestedRepository(repository) {
   return link?.split("\t")[1] ?? (await listUntracked(repository)).find((name) => name.endsWith("/")) ?? null;
 }
 
-/** The original as it is now. The task is kept as text, because one change to it can be allowed. */
-export async function readOriginal({ repository, taskFile, repliesFolder, ignoreReplies = [] }) {
+/**
+ * The original as it is now. The task is kept as text, because one change to it can be allowed. The stored
+ * replies are the ones of `repliesFolder` and, when it is given, of `planRepliesFolder`.
+ */
+export async function readOriginal({ repository, taskFile, repliesFolder, planRepliesFolder = null, ignoreReplies = [] }) {
   // One entry of the index is `<flag> <mode> <object> <stage>\t<name>`.
   const entries = await git(repository, "ls-files", "--stage", "-v", "-z");
   const names = [...new Set(records(entries).map((entry) => entry.slice(entry.indexOf("\t") + 1)))];
-  const [{ head, refs }, tracked, untracked, task, replies] = await Promise.all([
+  const repliesIn = async (folder) => filesState(folder, (await namesIn(folder)).filter((name) => !ignoreReplies.includes(name)));
+  const [{ head, refs }, tracked, untracked, task, ...replies] = await Promise.all([
     readRefState(repository),
     filesState(repository, names),
     listUntracked(repository).then((names) => filesState(repository, names)),
     readFile(taskFile, "utf8"),
-    namesIn(repliesFolder).then((names) => filesState(repliesFolder, names.filter((name) => !ignoreReplies.includes(name)))),
+    ...[repliesFolder, planRepliesFolder].filter(Boolean).map(repliesIn),
   ]);
-  return { head, refs, index: digest(entries), tracked, untracked, task, replies };
+  return { head, refs, index: digest(entries), tracked, untracked, task, replies: replies.join(" ") };
 }
 
 const PARTS = {

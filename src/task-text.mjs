@@ -2,8 +2,12 @@
 // itself is written by task-store.mjs. Only the parts named here change, and every other byte stays.
 
 import { formatInvocation, hostDescriptor, resolveVendor } from "./hosts.mjs";
+import { RULING } from "./stops.mjs";
 import { findVerdicts, firstEntry, firstLimitRecord, hasTaskLine, outline, readRecord, sectionText } from "./task-file.mjs";
 
+// What keeps the text of a ruling from being read as an entry of `## Review`.
+const RULING_FORM =
+  "In `## Review`, no line of the ruling is a heading with one to three marks, and none starts with `Implementation review`, `Implementation arbitration`, `Plan review` or `Plan arbitration`, whatever Markdown marks come before those words.";
 const CLEAR = "No proposal is outstanding.";
 const PROTECTED = "The review headings below are protected state: compaction may shorten the text under them, but never removes, merges or rewords a heading.";
 const LIST_ITEM = /^\s*(?:[-*+]|\d+[.)])\s|^\s+\S/;
@@ -147,11 +151,10 @@ export const envelope = ({ route, binding, role, handoff, permission, invocation
   return `\`\`\`text\n${lines.join("\n")}\n\`\`\`\n\n\`\`\`text\n${prompt}\n\`\`\``;
 };
 
-const reviewEnvelope = ({ reviewer }, { taskPath, handoff, reviewed, phase = "implementation" }) => {
-  const subject =
-    phase === "plan"
-      ? "Review the plan as a whole. Since the previous review, the plan was corrected"
-      : "Review the implementation against the task's plan and acceptance criteria. Since the previous review, the implementation was corrected";
+// `reviewed` is the handoff whose findings were corrected. The first review of a phase has none.
+const reviewEnvelope = ({ reviewer }, { taskPath, handoff, reviewed = null, phase = "implementation" }) => {
+  const subject = phase === "plan" ? "Review the plan as a whole." : "Review the implementation against the task's plan and acceptance criteria.";
+  const corrected = reviewed ? ` Since the previous review, the ${phase} was corrected to resolve the findings of ${reviewed}.` : "";
   return envelope({
     route: reviewer,
     binding: `reviewer.${phase}`,
@@ -160,7 +163,7 @@ const reviewEnvelope = ({ reviewer }, { taskPath, handoff, reviewed, phase = "im
     permission: "read-only",
     prompt: `Open \`${taskPath}\` (handoff ${handoff}).
 
-Act as reviewer. ${subject} to resolve the findings of ${reviewed}. Return exactly one APPROVED, CHANGES_REQUESTED, or BLOCKED verdict with findings, evidence, and the host, model, effort, and vendor you actually ran. Change no repository file. Run only checks that write nothing. A write failure from a check you could not run is not a product defect.`,
+Act as reviewer. ${subject}${corrected} Return exactly one APPROVED, CHANGES_REQUESTED, or BLOCKED verdict with findings, evidence, and the host, model, effort, and vendor you actually ran. Change no repository file. Run only checks that write nothing. A write failure from a check you could not run is not a product defect.`,
   });
 };
 
@@ -210,7 +213,10 @@ export function recordReview(text, { decision, reply, project, taskPath, today }
   const [blocker, action] =
     then === "blocked"
       ? [`- The implementation review of ${handoff} returned BLOCKED. Its entry in \`## Review\` says what it needs.`, `The human resolves what blocks the review of ${handoff} and issues a new handoff.`]
-      : [`- I${name.slice(1)} requested changes. No other review fits in the limit, and no arbiter is used for the implementation.`, `The human decides how the task goes on after ${name}.`];
+      : [
+          `- I${name.slice(1)} requested changes. No other review fits in the limit, and the workflow starts no arbiter. The human accepts the task, ends it or allows more reviews, or may ${RULING} ${RULING_FORM}`,
+          `The human decides how the task goes on after ${name}.`,
+        ];
   return task.block(blocker).replace("Next Action", action).replace("Next Handoff", CLEAR).done();
 }
 
@@ -290,10 +296,10 @@ Act as arbiter. The review that reached this phase's effective review limit retu
   });
 
 // What the round did, as its producer reports it.
-function addWork(task, { handoff, summary, route, role }) {
+function addWork(task, { round, summary, route, role }) {
   const on = route ? ` on ${attribution(route)}` : "";
-  if (summary.work) task.append("Work Completed", task.own(nested(`Corrections of ${handoff}, by the ${role}${on}:`, summary.work)));
-  if (summary.evidence) task.append("Evidence", task.own(nested(`Corrections of ${handoff}, as the ${role} reports them:`, summary.evidence)));
+  if (summary.work) task.append("Work Completed", task.own(nested(`${round}, by the ${role}${on}:`, summary.work)));
+  if (summary.evidence) task.append("Evidence", task.own(nested(`${round}, as the ${role} reports them:`, summary.evidence)));
   return task;
 }
 
@@ -325,7 +331,7 @@ export function recordPlanArbitration(text, { decision, reply, project, taskPath
 export function recordPlanBlock(text, { decision, reply, project = null, today, kind, summary = null }) {
   const { handoff } = decision;
   const task = appendReview(edit(text), { decision, reply, phase: "plan" });
-  if (summary) addWork(task, { handoff, summary, route: project?.planner, role: "planner" });
+  if (summary) addWork(task, { round: `Corrections of ${handoff}`, summary, route: project?.planner, role: "planner" });
   const name = reviewName(decision, "plan");
   let blocker;
   let action;
@@ -351,7 +357,7 @@ export function recordPlanBlock(text, { decision, reply, project = null, today, 
 export function recordPlanCorrection(copiedText, { decision, reply, summary, project, taskPath, today }) {
   const { handoff, nextHandoff } = decision;
   const task = appendReview(edit(copiedText), { decision, reply, phase: "plan" });
-  return addWork(task, { handoff, summary, route: project?.planner, role: "planner" })
+  return addWork(task, { round: `Corrections of ${handoff}`, summary, route: project?.planner, role: "planner" })
     .fields({ status: "active", phase: "planning", task_type: "planning", current_role: "planner", next_role: "reviewer", updated_at: today, handoff_id: handoff, next_handoff_id: nextHandoff })
     .replace("Next Action", `The reviewer reviews the plan again (${nextHandoff}), after the corrections of ${handoff}.`)
     .replace("Next Handoff", reviewEnvelope(project, { taskPath, handoff: nextHandoff, reviewed: handoff, phase: "plan" }))
@@ -361,22 +367,32 @@ export function recordPlanCorrection(copiedText, { decision, reply, summary, pro
 const correctionsOf = (decision) =>
   `The implementer corrects the blocking findings of ${reviewName(decision)}, which its entry in \`## Review\` holds, and runs the repository's checks. It is done when each one is resolved, with Work Completed and Evidence updated and the handoff of the next review, ${decision.nextHandoff}, issued.`;
 
-/** The write that ends a correction: its work, its evidence and the handoff of the next review. */
+// The round of the implementer that a summary ends: the first implementation, or the corrections of a review.
+const roundOf = ({ action, handoff }) =>
+  action === "implement"
+    ? { title: `Implementation of ${handoff}`, name: `the implementation of ${handoff}`, reviews: "reviews the implementation", goesOn: "goes on. The code may have a part of it.", reviewed: null }
+    : { title: `Corrections of ${handoff}`, name: `the corrections of ${handoff}`, reviews: "reviews the implementation again", goesOn: "go on. The code may have a part of them.", reviewed: handoff };
+const addRound = (text, { decision, summary, project }) =>
+  addWork(edit(text), { round: roundOf(decision).title, summary, route: project?.implementer, role: "implementer" });
+
+/** The write that ends a round of the implementer: its work, its evidence and the handoff of the next review. */
 export function issueReview(text, { decision, summary, project, taskPath, today }) {
   const { handoff, nextHandoff } = decision;
-  return addWork(edit(text), { handoff, summary, route: project?.implementer, role: "implementer" })
-    .fields({ status: "active", phase: "reviewing", current_role: "implementer", next_role: "reviewer", updated_at: today, next_handoff_id: nextHandoff })
-    .replace("Next Action", `The reviewer reviews the implementation again (${nextHandoff}), after the corrections of ${handoff}.`)
-    .replace("Next Handoff", reviewEnvelope(project, { taskPath, handoff: nextHandoff, reviewed: handoff }))
+  const { name, reviews, reviewed } = roundOf(decision);
+  return addRound(text, { decision, summary, project })
+    .fields({ status: "active", phase: "reviewing", current_role: "implementer", next_role: "reviewer", updated_at: today, handoff_id: handoff, next_handoff_id: nextHandoff })
+    .replace("Next Action", `The reviewer ${reviews} (${nextHandoff}), after ${name}.`)
+    .replace("Next Handoff", reviewEnvelope(project, { taskPath, handoff: nextHandoff, reviewed }))
     .done();
 }
 
-/** The write that ends a correction that its implementer did not finish. It asks for a decision. */
+/** The write that ends a round that its implementer did not finish. It asks for a decision. */
 export function blockCorrection(text, { decision, summary, reason, project, today }) {
-  const { handoff } = decision;
-  return addWork(edit(text), { handoff, summary, route: project?.implementer, role: "implementer" })
-    .fields({ current_role: "implementer", updated_at: today, ...BLOCKED })
-    .block(nested(`The implementer did not finish the corrections of ${handoff}:`, reason).trimEnd())
-    .replace("Next Action", `The human decides how the corrections of ${handoff} go on. The code may have a part of them.`)
+  const { name, goesOn } = roundOf(decision);
+  return addRound(text, { decision, summary, project })
+    .fields({ current_role: "implementer", updated_at: today, handoff_id: decision.handoff, ...BLOCKED })
+    .block(nested(`The implementer did not finish ${name}:`, reason).trimEnd())
+    .replace("Next Action", `The human decides how ${name} ${goesOn}`)
+    .replace("Next Handoff", CLEAR)
     .done();
 }

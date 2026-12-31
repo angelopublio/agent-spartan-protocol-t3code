@@ -22,7 +22,8 @@ const planReply = (handoff, verdict, taskText, { limit = 3, ...extra } = {}) => 
 
 describe("plan phase routing and vendor independence", () => {
   it("accepts Antigravity (Gemini) reviewing Claude Code with optional arbiter.plan", () => {
-    assert.equal(PLAN_PAIRS.length, 1);
+    assert.deepEqual(PLAN_PAIRS.map((pair) => [pair["reviewer.plan"], pair.planner]), [["Antigravity", "Claude Code"], ["Codex", "Claude Code"]]);
+    assert.equal(readProject(planAgentsFile({ reviewerPlan: "Codex | example | gpt-6.3-astra | high" }), "plan").reviewer.vendor, "OpenAI");
     assert.equal(project.stop, undefined);
     assert.equal(project.reviewer.vendor, "Google");
     assert.equal(project.planner.vendor, "Anthropic");
@@ -40,7 +41,7 @@ describe("plan phase routing and vendor independence", () => {
   });
 
   it("refuses unsupported hosts, unresolved Antigravity vendor, same-vendor pairs, and missing rows, naming the row", () => {
-    for (const host of ["Codex", "Claude Code", "Grok Build", "Cursor"]) {
+    for (const host of ["Claude Code", "Grok Build", "Cursor"]) {
       const res = readProject(planAgentsFile({ reviewerPlan: `${host} | example | model-x | high` }), "plan");
       assert.equal(res.stop?.code, "route", host);
       assert.match(res.stop.reason, /"reviewer\.plan"/);
@@ -175,7 +176,12 @@ describe("decidePlan table, limits and arbitration guards", () => {
     assert.equal(ask({ type: "implementation" }).stop?.code, "task");
     assert.equal(ask({ next: "none", accepted: "HX-001" }).stop?.code, "handoff");
     assert.equal(ask({ role: "planner" }).stop?.code, "handoff");
-    assert.equal(ask({ accepted: "HX-001", next: "HX-002", entries: ["### Plan review 1 of 3, HX-001: APPROVED"] }).stop?.code, "state");
+    // A plan that went back to planning after its approval is reviewed again, as the next number under the limit.
+    const approved = ["### Plan review 1 of 3, HX-001: APPROVED"];
+    const again = ask({ accepted: "HX-001", next: "HX-002", entries: approved, limits: [PLAN_FREEZE] });
+    assert.deepEqual([again.action, again.handoff, again.number, again.limit], ["review", "HX-002", 2, 3]);
+    assert.equal(ask({ accepted: "HX-001", next: "HX-002", entries: approved.map((one) => one.replace("of 3", "of 1")), limits: [PLAN_FREEZE.replaceAll("3", "1")] }).stop?.code, "limit-reached");
+    assert.equal(ask({ accepted: "HX-001", next: "HX-001", entries: approved }).stop?.code, "state");
     assert.equal(ask({ accepted: "HX-001", next: "HX-002", entries: ["### Plan arbitration, HX-001: APPROVED"] }).stop?.code, "state");
     assert.equal(ask({ accepted: "HX-001", next: "HX-002", entries: ["### Implementation review 1 of 3, HX-001: CHANGES_REQUESTED"] }).stop?.code, "state");
 

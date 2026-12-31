@@ -163,7 +163,7 @@ for (const isDown of [false, true]) {
       assert.match(message, /^Not now\. .+Next step: .+ Account profile: .+\.$/);
       assert.ok(message.length < 2000);
       if (isDown) checkLastAgent({ server, run, message });
-      if (isDown) assert.match(message, /could not be compared with before the stage.+Next step: Check in T3 Code that the old conversation has ended, and read the task\. If a review is pending, start a new run\. If not, finish the round by hand/);
+      if (isDown) assert.match(message, /could not be compared with before the stage.+Next step: Check in T3 Code that the old conversation has ended, and read the task\. If a review is pending, start a new run of `spartan-implementation-review`\. If not, finish the round by hand/);
       return void (await checkNewRun({ project, server }));
     });
   });

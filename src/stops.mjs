@@ -4,11 +4,20 @@ import { formatProfileNote } from "./account-profiles.mjs";
 
 const SEE = 'See "When a run stops" in the README.';
 const FINISH = "finish the round by hand, clear the block and issue the handoff of the next review. After an approval, complete the task instead.";
+/** How much of a reason a message has room for. */
+export const REASON_LENGTH = 850;
+/** The way with an arbiter that a person asks, after the last implementation review that fits. */
+export const RULING =
+  "ask the arbiter bound in `arbiter.implementation` by a direct request, read-only, for a ruling on the findings of the last review. Record the ruling below the last entry of `## Review`, under the heading `#### Arbitration ruling`, and the decision in `## Decisions`. Then clear the block and close the task by hand, or with an implementer that you start. No new run is needed.";
+// What the task still needs before its first implementation review.
+const HAND_IN =
+  "Have `Work Completed`, `Evidence` and the handoff of the first review written in the task, and only then start a run of `spartan-implementation-review`, which reviews.";
 
 // The codes with one next step, wherever the run was.
 const NEXT_STEPS = {
   settings: "Correct the setting or the input named above and start a new run.",
-  route: "Correct what the reason above names in `AGENTS.md`, the `## Agent hosts` table or the line `Mid-task changes allowed` under `## Spartan tasks`, and start a new run.",
+  route: "Correct what the reason above names in `AGENTS.md`, the `## Agent hosts` table or the line `Mid-task changes allowed` or `Implementation start` under `## Spartan tasks`, and start a new run.",
+  uncommitted: "Commit or put away the changes that the reason above names, or set the line `Implementation start` to `manual`, and start a new run.",
   "account-profile": "Correct the account profiles registry (~/.spartan-account-profiles/profiles.json) or the selected profile name, and start a new run.",
   "account-profile-changed":
     "Put back the account profile, the hosts and the provider mappings of the task's last run, or allow the change with the line `Mid-task changes allowed` under `## Spartan tasks` in `AGENTS.md`. Its values are `none` (the same as no line), `hosts`, and `hosts and account profile`, which a record that is missing or cannot be read also needs. Then start a new run.",
@@ -18,7 +27,7 @@ const NEXT_STEPS = {
   state: "Do what the reason above says: put the task and the stored replies in agreement by hand, then start a new run, unless nothing is left for the workflow.",
   confirmation: "If the latest implementation limit in the task is yours, start a new run with it as `confirmedLimit`.",
   "limit-changed": "If the change is yours, start a new run with the new limit as `confirmedLimit`.",
-  "limit-reached": `Decide: accept the task, end it, or allow more reviews. For more reviews, record the limit change and, if no review is pending, finish the round by hand, clear the block and issue the handoff of the next review. Then start a new run with that limit as \`confirmedLimit\`. ${SEE}`,
+  "limit-reached": `Decide: accept the task, end it, or allow more reviews. For more reviews, record the limit change and, if no review is pending, finish the round by hand, clear the block and issue the handoff of the next review. Then start a new run with that limit as \`confirmedLimit\`. Or ${RULING} ${SEE}`,
   blocked: `Read what blocks the task in its file and decide. Then ${FINISH} The workflow never clears a block. ${SEE}`,
   copy: "Correct the folder of the review copy and start a new run.",
 };
@@ -46,12 +55,15 @@ const WAYS = {
   start: "Start a new run.",
   record: "Start a new run. It records the reply that is stored, with no other review.",
   review: `${CHECK_OLD} It records a reply that is already stored, or reviews again.`,
+  implement: `Check in T3 Code that the implementer's conversation has ended, read its answer and look at the changes in the code. The plan is approved, and its implementer handoff is still pending in the task. Finish the implementation: in that conversation, by starting that handoff by hand in the implementer, or yourself. ${HAND_IN} ${SEE}`,
   correct: `Check in T3 Code that the implementer's conversation has ended, read its answer and look at the changes in the code. Finish the corrections in that conversation, with an implementer that you start, or yourself. Have \`Work Completed\`, \`Evidence\` and the handoff of the next review written in the task, and only then start a new run, which reviews. ${SEE}`,
   close: `Check in T3 Code that the old conversation has ended, and read the task. Start its closing handoff by hand in the implementer if it is still pending, or complete the task yourself. No new run is needed. ${SEE}`,
   blocked: `Read what blocks the task in its file and decide. Then ${FINISH} ${SEE}`,
-  unknown: `Check in T3 Code that the old conversation has ended, and read the task. If a review is pending, start a new run. If not, finish the round by hand. ${SEE}`,
+  unknown: `Check in T3 Code that the old conversation has ended, and read the task. If a review is pending, start a new run of \`spartan-implementation-review\`. If not, finish the round by hand. ${SEE}`,
 };
 const WITHOUT_RUN = ["close", "blocked"];
+// The approval is recorded, and the first implementer did not start.
+const UNCOMMITTED_AFTER_APPROVAL = `Commit or put away the changes that the reason above names. No implementer started. The plan is approved, and its implementer handoff is pending in the task: start it by hand in the implementer, or implement the plan yourself. ${HAND_IN} ${SEE}`;
 
 const PLAN_RESTART = `${CHECK_OLD} A new run reuses any stored reply for the same task text and effective limit, and makes an unfinished correction again from the beginning.`;
 const PLAN_LIMIT_BASE =
@@ -86,8 +98,9 @@ export function wayOn({ phase, at, command = null }) {
 
 function nextStep({ code, phase, at, command, arbiter }) {
   if (phase === "plan" && code === "limit-reached" && arbiter) return PLAN_ARBITER_STEP;
-  // A new run does not go on from a correction or a closing round, whatever has to be corrected first.
-  if (phase !== "plan" && ["entries", "handoff", "state"].includes(code) && ["correct", "close"].includes(at)) {
+  if (code === "uncommitted" && at === "implement") return UNCOMMITTED_AFTER_APPROVAL;
+  // A new run does not go on from a round of the implementer, whatever has to be corrected first.
+  if (phase !== "plan" && ["entries", "handoff", "state", "account-profile-changed"].includes(code) && ["implement", "correct", "close"].includes(at)) {
     return `Correct what the reason above names. ${wayOn({ phase, at, command })}`;
   }
   const step = (phase === "plan" ? PLAN_NEXT_STEPS[code] : null) ?? NEXT_STEPS[code];
@@ -100,7 +113,7 @@ export function stopMessage(task, { code, reason, handoff, notes = [], command =
   const about = handoff ? `Task ${task}, ${handoff}` : `Task ${task}`;
   // T3 Code cuts the text of a run at 2,000 characters, and the next step must survive the cut.
   const cut = (text, length) => (text.length > length ? `${text.slice(0, length)}…` : text);
-  const said = `${about}: stopped (${code}). ${cut(reason, 850)}`;
+  const said = `${about}: stopped (${code}). ${cut(reason, REASON_LENGTH)}`;
   const profileLine = profile ? cut(formatProfileNote(profile), 200) : "";
   const next = `Next step: ${nextStep({ code, phase, at, command, arbiter })}`;
   const used = said.length + next.length + (profileLine ? profileLine.length + 1 : 0);

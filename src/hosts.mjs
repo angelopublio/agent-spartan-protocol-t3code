@@ -23,6 +23,8 @@ export const HOSTS = Object.freeze({
   Antigravity: Object.freeze({
     kind: "antigravity",
     effortOption: "thought_level",
+    // Its reviewer works in this permission mode, and any other one in the mode of the stage.
+    reviewMode: "auto",
     invocation: Object.freeze({ kind: "prose", value: "Name the spartan skill and use the prompt below." }),
     vendor: (model) => {
       if (typeof model !== "string") return null;
@@ -41,6 +43,7 @@ export const ACTIVE_PAIRS = Object.freeze([
 /** Allowed active (reviewer, planner) host pairings for the plan review workflow. */
 export const PLAN_PAIRS = Object.freeze([
   Object.freeze({ "reviewer.plan": "Antigravity", planner: "Claude Code" }),
+  Object.freeze({ "reviewer.plan": "Codex", planner: "Claude Code" }),
 ]);
 
 const PHASE_ROLES = Object.freeze({

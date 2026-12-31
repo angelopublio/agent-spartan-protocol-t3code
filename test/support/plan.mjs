@@ -1,6 +1,79 @@
-// Shared synthetic fixtures for plan-review unit and integration tests.
+// Shared synthetic fixtures for plan-review unit and integration tests, and the stand-in agents of a plan.
 
-import { TASK_PATH } from "./project.mjs";
+import { readdir, readFile, writeFile } from "node:fs/promises";
+import path from "node:path";
+
+import { standIns, summaryText } from "./agents.mjs";
+import { makeProject, TASK_PATH } from "./project.mjs";
+
+/** The account of each host that takes part in the two workflows. */
+export const PLAN_PROFILES = {
+  default: "example",
+  profiles: {
+    example: { Codex: "codex-instance", "Claude Code": "claude-instance", Antigravity: "agy-instance" },
+  },
+};
+
+/** The stand-ins of the plan review: its reviewer, and the planner that corrects the copied task. */
+export function planStandIns({ verdicts, body = "Findings of the plan review.", on = {}, editPlan = defaultPlanEdit }) {
+  const given = new Map();
+  const left = [...verdicts];
+  return async (options, api) => {
+    const isPlanner = options.brief.includes("SPARTAN-RESULT");
+    const role = isPlanner ? "planner" : "reviewer";
+    const reach = async (point) => {
+      const special = await on[`${role}: ${point}`]?.({ options, ...api });
+      await api.at(point);
+      return special;
+    };
+    if (isPlanner) {
+      await reach("start");
+      await api.wait();
+      const copiedTask = options.brief.match(/^Task \d+: (.+)$/m)[1];
+      const handoff = options.brief.match(/^Handoff: (HX-\d+)$/m)[1];
+      const current = await readFile(copiedTask, "utf8");
+      const edited = await editPlan(current, { copiedTask, handoff, options, ...api });
+      if (typeof edited === "string") await writeFile(copiedTask, edited);
+      const special = await reach("corrected");
+      return (
+        special ?? {
+          outcome: "done",
+          value: `Plan updated.\n\n${summaryText(handoff, { work: "- Tightened scope and plan steps.", evidence: "- Checked codebase files." })}`,
+        }
+      );
+    }
+
+    const handoff = options.brief.match(/^SPARTAN-HANDOFF: (HX-\d+)$/m)[1];
+    if (!given.has(handoff)) given.set(handoff, left.shift());
+    await reach("start");
+    await api.wait();
+    await api.wait();
+    const special = await reach("working");
+    const lines = options.brief.match(/^SPARTAN-(HANDOFF|EXECUTION): .*$/gm).join("\n");
+    return special ?? { outcome: "done", value: `${body}\n\n${lines}\nSPARTAN-VERDICT: ${given.get(handoff)}\n` };
+  };
+}
+
+export function defaultPlanEdit(text, { handoff }) {
+  return text.replace("Add the workflow and its tests.", `Add the workflow and its tests (resolved ${handoff}).`);
+}
+
+/** The stand-ins of a whole automatic run: `plan` and `implementation` are the options of each side. */
+export function automaticStandIns({ plan, implementation }) {
+  const [planner, implementer] = [planStandIns(plan), standIns(implementation)];
+  return (options, api) => (/^Review phase: plan$/m.test(options.brief) ? planner : implementer)(options, api);
+}
+
+export async function makePlanProject(t, { task = {}, agents = planAgentsFile(), worktree = false } = {}) {
+  const project = await makeProject(t, { agents, worktree });
+  await project.writeTask(planTaskText(task));
+  const planRepliesFolder = path.join(project.opsRoot, ".spartan-t3code", "plan", "0002");
+  return {
+    ...project,
+    planRepliesFolder,
+    planReplies: async () => (await readdir(planRepliesFolder).catch(() => [])).sort(),
+  };
+}
 
 export const PLAN_FREEZE = "- Plan review limit: 3 (source: project `AGENTS.md`, `Review cycles: 3`, policy: review-v1)";
 
@@ -15,7 +88,10 @@ export function planAgentsFile({
   arbiterPlan = `Grok Build | ${profile} | grok-4.7 | high`,
   implementer = `Antigravity | ${profile} | gemini-4-neon | high`,
   reviewerImpl = `Codex | ${profile} | gpt-6.3-astra | high`,
+  start = [],
+  changes = [],
 } = {}) {
+  const lines = [...[start].flat().map((value) => `Implementation start: ${value}`), ...[changes].flat().map((value) => `Mid-task changes allowed: ${value}`)];
   const rows = [
     planner !== null ? `| planner | ${planner} |` : null,
     reviewerPlan !== null ? `| reviewer.plan | ${reviewerPlan} |` : null,
@@ -35,7 +111,7 @@ ${rows.join("\n")}
 
 Storage: external
 Review cycles: ${cycles}
-`;
+${lines.map((line) => `${line}\n`).join("")}`;
 }
 
 export function planEnvelope(handoff, { role = "reviewer", permission = "read-only", host = "Antigravity", taskPath = TASK_PATH } = {}) {

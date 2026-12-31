@@ -5,11 +5,11 @@ import { lstat, mkdir, readFile, realpath } from "node:fs/promises";
 import path from "node:path";
 
 import { createProfileRecord, formatProfileNote, readProfileRecord, replaceProfileRecord, resolveProfile, verifyProfileRecord } from "./account-profiles.mjs";
-import { changedInCopy, changedParts, checkCopyFolder, copiedTaskFile, findCopyProblem, findNestedRepository, git, gitSetting, makeCopy, PROJECT, projectHashFromCommonDir, readOriginal, realFolder } from "./checkout.mjs";
+import { changedInCopy, changedParts, checkCopyFolder, copiedTaskFile, findCopyProblem, findNestedRepository, git, gitSetting, listUncommitted, makeCopy, PROJECT, projectHashFromCommonDir, readOriginal, realFolder } from "./checkout.mjs";
 import { checkReply, keepRefusedPlanReply, keepRefusedReply, listPlanReplies, listReplies, namesIn, readSummary, storePlanReply, storeReply } from "./replies.mjs";
 import { checkClosed, decide, decidePlan, limitRecords, readProject } from "./rules.mjs";
-import { stop } from "./stops.mjs";
-import { isHandoffId, isOnlyLaterLimitChange, isSuggestion, parseTask, sectionText } from "./task-file.mjs";
+import { REASON_LENGTH, stop } from "./stops.mjs";
+import { awaitsImplementation, isHandoffId, isOnlyLaterLimitChange, isSuggestion, nextHandoffId, parseTask, sectionText } from "./task-file.mjs";
 import { hashOf } from "./task-store.mjs";
 import { blockCorrection, checkPlanEdits, issueReview, recordPlanApproval, recordPlanArbitration, recordPlanBlock, recordPlanCorrection, recordReview } from "./task-text.mjs";
 
@@ -144,21 +144,30 @@ export async function prepare({ repository: given, task }, host) {
   };
 }
 
-// The checkout, the task and the stored replies of the phase, as they are now.
-const readNow = (setup, phase = "implementation", ignoreReplies = []) =>
-  readOriginal({ repository: setup.repository, taskFile: setup.taskFile, repliesFolder: phase === "plan" ? setup.planRepliesFolder : setup.repliesFolder, ignoreReplies });
+// The checkout, the task and the stored replies as they are now. The implementation side has the replies of the
+// plan too, which its agents may not change either. It is compared only with one of the same phase.
+const readNow = async (setup, phase = "implementation", ignoreReplies = []) => {
+  const { repository, taskFile, repliesFolder, planRepliesFolder } = setup;
+  const folders = phase === "plan" ? { repliesFolder: planRepliesFolder } : { repliesFolder, planRepliesFolder };
+  return { phase, ...(await readOriginal({ repository, taskFile, ...folders, ignoreReplies })) };
+};
 
-async function resolveProjectProfile(setup, phase, host) {
+// `AGENTS.md` and the machine registry. A run reads them once, so all that it selects comes from the same two texts.
+async function readConfiguration({ repository }, host) {
   let agentsText;
   try {
-    agentsText = await readFile(path.join(setup.repository, "AGENTS.md"), "utf8");
+    agentsText = await readFile(path.join(repository, "AGENTS.md"), "utf8");
   } catch (error) {
     return stop("route", `\`AGENTS.md\` cannot be read (${error.code ?? "read error"}).`);
   }
+  return { agentsText, registryResult: await host.accountProfiles() };
+}
+
+function resolveProjectProfile({ agentsText, registryResult }, phase) {
   const project = readProject(agentsText, phase);
   if (project.stop) return project;
   const routes = [project.reviewer, phase === "plan" ? project.planner : project.implementer];
-  const resolved = resolveProfile({ tableProfile: project.accountProfile, registryResult: await host.accountProfiles(), routes });
+  const resolved = resolveProfile({ tableProfile: project.accountProfile, registryResult, routes });
   if (!resolved.ok) return stop(resolved.code, resolved.reason);
   return { project, profile: resolved.profile, instances: resolved.instances, bindings: resolved.bindings };
 }
@@ -171,33 +180,50 @@ async function resolveProjectProfile(setup, phase, host) {
 export async function selectProfile({ setup, server }, host) {
   const interrupted = findInterruption(server, host);
   if (interrupted) return interrupted;
-  const resolved = await resolveProjectProfile(setup, "implementation", host);
-  if (resolved.stop) return resolved;
-  const { project, profile, bindings } = resolved;
-  if (project.changes === "hosts and account profile") return { ...resolved, record: "other" };
+  const configuration = await readConfiguration(setup, host);
+  return configuration.stop ? configuration : selectImplementation(setup, configuration);
+}
+
+async function selectImplementation(setup, configuration) {
+  const resolved = resolveProjectProfile(configuration, "implementation");
+  return resolved.stop ? resolved : compareRecord(setup, resolved);
+}
+
+// The selection with its `record`, from the task's account profile record as it is on disk now, or a stop.
+async function compareRecord(setup, selection, handoff = null) {
+  const { project, profile, bindings } = selection;
+  const refuse = (reason) => stop("account-profile-changed", reason, { handoff });
+  if (project.changes === "hosts and account profile") return { ...selection, record: "other" };
 
   const stored = await readProfileRecord(setup.profileFile);
-  if (stored.status === "invalid") return stop("account-profile-changed", stored.reason);
+  if (stored.status === "invalid") return refuse(stored.reason);
   if (stored.status === "missing") {
-    if ((await namesIn(setup.repliesFolder)).length === 0) return { ...resolved, record: "missing" };
-    return stop("account-profile-changed", "The task's account profile record is missing, while replies are already stored for this task.");
+    if ((await namesIn(setup.repliesFolder)).length === 0) return { ...selection, record: "missing" };
+    return refuse("The task's account profile record is missing, while replies are already stored for this task.");
   }
   const verified = verifyProfileRecord(stored.record, { taskPath: setup.taskPath, ...profile, bindings, changes: project.changes });
-  return verified.ok ? { ...resolved, record: verified.same ? "same" : "other" } : stop("account-profile-changed", verified.reason);
+  return verified.ok ? { ...selection, record: verified.same ? "same" : "other" } : refuse(verified.reason);
 }
 
 /**
  * Decides the next step of an implementation review run. `recorded` is the handoff whose review this run
- * recorded last. The first action of the run also writes the record of what it started with.
+ * recorded last. The first action of the run also writes the record of what it started with. `issued` is
+ * the handoff of the first review, only right after the implementation of the same run: no reply can be its review yet.
  */
-export async function decideNext({ setup, server, confirmedLimit, startLimits, selection, recorded = null }, host) {
+export async function decideNext({ setup, server, confirmedLimit, startLimits, selection, recorded = null, issued = null }, host) {
   const interrupted = findInterruption(server, host);
   if (interrupted) return interrupted;
   const original = await readNow(setup);
+  // One listing for the early reply and for the decision. It comes after the picture of the original, so a reply
+  // that is in the picture is in it too, and a later one shows as a change of the original.
+  const replies = await listReplies(setup.repliesFolder);
+  // It comes before every other stop, after which a new run would record that reply.
+  const early = issued ? findEarlyReplies(setup, replies, issued, "The first implementation has just ended, and no reviewer has seen it", " The new run after that is one of `spartan-implementation-review`.") : null;
+  if (early) return early;
   const decision = decide({
     text: original.task,
     taskPath: setup.taskPath,
-    replies: await listReplies(setup.repliesFolder),
+    replies,
     project: selection.project,
     confirmedLimit,
     startLimits,
@@ -205,12 +231,16 @@ export async function decideNext({ setup, server, confirmedLimit, startLimits, s
   });
   if (decision.stop) return decision;
 
-  if (startLimits === null && selection.record !== "same") {
-    const binding = { taskPath: setup.taskPath, alias: selection.profile.alias, bindings: selection.bindings };
-    const written = selection.record === "missing" ? await createProfileRecord(setup.profileFile, binding) : await replaceProfileRecord(setup.profileFile, binding, host);
-    if (!written) return stop("account-profile-changed", "Another run wrote the task's account profile record, with other bindings.", { handoff: decision.handoff });
-  }
-  return { decision, project: selection.project, original, limits: limitRecords(original.task), today: dayOf(host.now()) };
+  const failed = startLimits === null ? await keepProfile(setup, selection, decision.handoff, host) : null;
+  return failed ?? { decision, project: selection.project, original, limits: limitRecords(original.task), today: dayOf(host.now()) };
+}
+
+// Makes the task's account profile record say what this run uses. Returns null, or the stop of a record that was not written.
+async function keepProfile(setup, { record: state, profile, bindings }, handoff, host) {
+  if (state === "same") return null;
+  const binding = { taskPath: setup.taskPath, alias: profile.alias, bindings };
+  const written = state === "missing" ? await createProfileRecord(setup.profileFile, binding) : await replaceProfileRecord(setup.profileFile, binding, host);
+  return written ? null : stop("account-profile-changed", "Another run wrote the task's account profile record, with other bindings.", { handoff });
 }
 
 // The local date, as the frontmatter has it.
@@ -248,7 +278,7 @@ export async function record({ setup, decided, server }, host) {
   if (failed) return failed;
   if (then === "blocked") return stop("blocked", "The reviewer returned BLOCKED. It is recorded and not counted.", { handoff });
   if (then === "limit") {
-    return stop("limit-reached", `Review ${number} of ${limit} requested changes, it is recorded, and no other review fits. No arbiter is used for the implementation.`, { handoff });
+    return stop("limit-reached", `Review ${number} of ${limit} requested changes, it is recorded, and no other review fits. The workflow starts no arbiter. You can ask the one bound in \`arbiter.implementation\` for a ruling, as the next step says.`, { handoff });
   }
   return { outcome: "recorded" };
 }
@@ -406,8 +436,8 @@ function findRoundProblem({ decision: { handoff }, original }, now, attempts) {
 }
 
 /**
- * The checks that end a correction, and the write of what its implementer answered, which issues the
- * next review or blocks the task.
+ * The checks that end the first implementation or a correction, and the write of what its implementer
+ * answered, which issues the next review or blocks the task.
  */
 export async function checkCorrection({ setup, decided, server, reply, attempts }, host) {
   const interrupted = findInterruption(server, host);
@@ -425,9 +455,10 @@ export async function checkCorrection({ setup, decided, server, reply, attempts 
     return (await writeTask(setup, { handoff, before: original.task, after: issueReview(original.task, request) }, host)) ?? { outcome: "next" };
   }
   const reason = summary.ok ? summary.blocker : `Its summary is not valid. ${summary.reason}`;
+  const round = decision.action === "implement" ? "implementation" : "corrections";
   return (
     (await writeTask(setup, { handoff, before: original.task, after: blockCorrection(original.task, { ...request, reason }) }, host)) ??
-    stop(summary.ok ? "blocked" : "unfinished", `The implementer did not finish the corrections, and the task is blocked. ${reason}`, { handoff, at: "blocked" })
+    stop(summary.ok ? "blocked" : "unfinished", `The implementer did not finish the ${round}, and the task is blocked. ${reason}`, { handoff, at: "blocked" })
   );
 }
 
@@ -473,14 +504,53 @@ export async function readNotice({ setup, decided, server, outcome, profile = nu
 
 // --- Plan review workflow steps (no account profile record) ---
 
-/** Resolves `AGENTS.md` and the machine registry once at entry for `spartan-plan-review`. */
+/**
+ * Resolves `AGENTS.md` and the machine registry once at entry for `spartan-plan-review`. With
+ * `Implementation start: automatic`, `implementation` is what an implementation review run selects.
+ */
 export async function selectPlanProfile({ setup, server }, host) {
   const interrupted = findInterruption(server, host);
   if (interrupted) return interrupted;
-  return resolveProjectProfile(setup, "plan", host);
+  const configuration = await readConfiguration(setup, host);
+  if (configuration.stop) return configuration;
+  const plan = resolveProjectProfile(configuration, "plan");
+  if (plan.stop || plan.project.start !== "automatic") return plan;
+  const implementation = await selectImplementation(setup, configuration);
+  return implementation.stop ? implementation : { ...plan, implementation };
 }
 
-/** Decides the next step of a plan review run. Stops with `{ interrupted }` if T3 Code restarted. */
+// The stop of a checkout whose own changes the implementation reviewer would take for a part of the implementation, or null.
+async function findUncommitted({ repository }, handoff) {
+  const names = await listUncommitted(repository);
+  if (names.length === 0) return null;
+  const count = names.length === 1 ? "1 change that is" : `${names.length} changes that are`;
+  const tell = (listed) => {
+    if (listed.length === 0) return `The code repository has ${count} not committed. No path is short enough to be named here: \`git status\` lists them.`;
+    const left = names.length - listed.length;
+    return `The code repository has ${count} not committed: ${listed.map((name) => `\`${name}\``).join(", ")}${left > 0 ? `, and ${left} more` : ""}.`;
+  };
+  // Up to ten, each one whole. A longer reason would be cut, and the count at its end with it.
+  const listed = [];
+  for (const name of names) {
+    if (listed.length < 10 && tell([...listed, name]).length <= REASON_LENGTH) listed.push(name);
+  }
+  return stop("uncommitted", tell(listed), { handoff });
+}
+
+// The stop of a reply that was stored before the first review of the implementation could begin, or null. That
+// review would be skipped for it. The replies stay where they are, for a person to look at.
+function findEarlyReplies({ repliesFolder }, replies, handoff, when, then = "") {
+  const early = replies.map((reply) => reply.handoff);
+  if (early.length === 0) return null;
+  const listed = `${early.slice(0, 10).join(", ")}${early.length > 10 ? ` and ${early.length - 10} more` : ""}`;
+  return stop("state", `${when}, and implementation replies are already stored in ${repliesFolder}: ${listed}. One of them could take the place of the first review, so the run did not go on. Look at them, and move them out of that folder.${then}`, { handoff });
+}
+
+// What keeps the first implementer of an automatic run from starting, looked at before the first agent and right before it.
+const findObstacle = async (setup, handoff) =>
+  (await findUncommitted(setup, handoff)) ?? findEarlyReplies(setup, await listReplies(setup.repliesFolder), handoff, "The first implementation is not made");
+
+/** Decides the next step of a plan review run. An automatic one goes on only when nothing is in the way of its first implementer. */
 export async function decideNextPlan({ setup, confirmedLimit, startLimits, selection, server }, host) {
   const interrupted = findInterruption(server, host);
   if (interrupted) return interrupted;
@@ -494,6 +564,8 @@ export async function decideNextPlan({ setup, confirmedLimit, startLimits, selec
     startLimits,
   });
   if (decision.stop) return decision;
+  const obstacle = startLimits === null && selection.implementation ? await findObstacle(setup, decision.handoff) : null;
+  if (obstacle) return obstacle;
   return {
     decision,
     project: selection.project,
@@ -540,7 +612,7 @@ export async function applyPlanOutcome({ setup, decided, server }, host) {
   const failed = await writeTask(setup, { handoff, before: original.task, after }, host);
   if (failed) return failed;
 
-  if (action === "approve") return { outcome: "approved" };
+  if (action === "approve") return { outcome: "approved", task: after };
   if (action === "block") return stop("blocked", "The plan reviewer returned BLOCKED. It is recorded and not counted.", { handoff });
   if (action === "arbitrate") {
     return stop(
@@ -554,6 +626,24 @@ export async function applyPlanOutcome({ setup, decided, server }, host) {
     `Plan review ${number} of ${limit} requested changes, it is recorded, and no other plan review fits. The task is blocked for the human.`,
     { handoff },
   );
+}
+
+/**
+ * What comes right before the first implementer of an automatic run: `task` is the text that its approval
+ * wrote. It compares the account profile record again, because the plan review took its time, writes it when
+ * it is missing or differs, and gives what the stage works from.
+ */
+export async function beginImplementation({ setup, server, selection, handoff, task }, host) {
+  const interrupted = findInterruption(server, host);
+  if (interrupted) return interrupted;
+  const original = await readNow(setup);
+  if (original.task !== task) return taskChanged(handoff);
+  const obstacle = await findObstacle(setup, handoff);
+  if (obstacle) return obstacle;
+  const compared = await compareRecord(setup, selection, handoff);
+  if (compared.stop) return compared;
+  const failed = await keepProfile(setup, compared, handoff, host);
+  return failed ?? { decision: { action: "implement", handoff, nextHandoff: nextHandoffId(handoff) }, project: selection.project, original, today: dayOf(host.now()) };
 }
 
 /** Validates and adopts a planner correction (or records a valid planner BLOCKED) in one atomic write. */
@@ -634,10 +724,12 @@ const LOOK = "look at the task and at the old conversation.";
 /**
  * What is on disk against what was there before the stage, for every unsuccessful exit of both workflows:
  * a stop, an interruption and a cancellation. It never claims what it did not check. `at` names what
- * the task waits for when a write of the workflow reached it, and is null otherwise.
+ * the task waits for when a write of the workflow reached it, and is null otherwise. An approval of the
+ * plan tells it only in a run that is `automatic`, which goes on to the implementation.
  */
-export async function inspectExit({ setup, phase, original = null, handoff = null, stageKind = null, ignoreReplies = [] }) {
+export async function inspectExit({ setup, original = null, handoff = null, stageKind = null, automatic = false, ignoreReplies = [] }) {
   const result = (fields) => ({ changed: [], unchanged: false, at: null, ...fields });
+  const phase = original?.phase;
   const now = setup && original ? await readNow(setup, phase, ignoreReplies).catch(() => null) : null;
   if (!now) return result({ note: UNCOMPARED });
   const changed = changedParts(original, now);
@@ -650,12 +742,14 @@ export async function inspectExit({ setup, phase, original = null, handoff = nul
     return result({ changed, note: `A reply for ${handoff} is already stored on disk; the original repository and task are unchanged.` });
   }
   const { problems, meta, entries } = parseTask(now.task);
-  const { meta: before } = parseTask(original.task);
-  const moved = ["status", "handoff_id", "next_handoff_id"].some((field) => meta[field] !== before[field]);
-  if (moved && problems.length === 0 && meta.handoff_id === handoff && entries.some((entry) => entry.handoff === handoff)) {
+  const before = parseTask(original.task);
+  const moved = ["status", "handoff_id", "next_handoff_id"].some((field) => meta[field] !== before.meta[field]);
+  // The first implementation is the one round of a run that ends with no entry of its own.
+  const isRecorded = awaitsImplementation(before) || entries.some((entry) => entry.handoff === handoff);
+  if (moved && problems.length === 0 && meta.handoff_id === handoff && isRecorded) {
     const [detail, at] =
       phase === "plan" && meta.task_type === "implementation"
-        ? ["The task file was already moved to implementation", null]
+        ? ["The task file was already moved to implementation", automatic ? "implement" : null]
         : meta.status === "blocked"
           ? ["The task file was already updated and is blocked", "blocked"]
           : [`The task file already records ${handoff} (next handoff ${meta.next_handoff_id})`, placeOf(meta, entries)];

@@ -9,15 +9,8 @@ import { findHandoffProblem, parseTask, sectionText } from "../src/task-file.mjs
 import { hashOf } from "../src/task-store.mjs";
 import { standIns, summaryText } from "./support/agents.mjs";
 import { createServer } from "./support/engine.mjs";
-import { planAgentsFile, planTaskText } from "./support/plan.mjs";
-import { addDecision, envelope, git, headingsOf, makeProject, replyText, TASK_PATH } from "./support/project.mjs";
-
-const PLAN_PROFILES = {
-  default: "example",
-  profiles: {
-    example: { Codex: "codex-instance", "Claude Code": "claude-instance", Antigravity: "agy-instance" },
-  },
-};
+import { defaultPlanEdit, makePlanProject, PLAN_FREEZE, PLAN_PROFILES, planAgentsFile, planEnvelope, planStandIns } from "./support/plan.mjs";
+import { addDecision, envelope, git, headingsOf, replyText, TASK_PATH } from "./support/project.mjs";
 
 const PLAN_ONLY_PROFILES = {
   default: "example",
@@ -28,60 +21,6 @@ const PLAN_ONLY_PROFILES = {
 
 const planHeadingsOf = (text) => text.split("\n").filter((line) => line.startsWith("### Plan"));
 const agentsOf = (server) => server.events.filter((event) => event.startsWith("agent HX"));
-
-function planStandIns({ verdicts, body = "Findings of the plan review.", on = {}, editPlan = defaultPlanEdit }) {
-  const given = new Map();
-  const left = [...verdicts];
-  return async (options, api) => {
-    const isPlanner = options.brief.includes("SPARTAN-RESULT");
-    const role = isPlanner ? "planner" : "reviewer";
-    const reach = async (point) => {
-      const special = await on[`${role}: ${point}`]?.({ options, ...api });
-      await api.at(point);
-      return special;
-    };
-    if (isPlanner) {
-      await reach("start");
-      await api.wait();
-      const copiedTask = options.brief.match(/^Task \d+: (.+)$/m)[1];
-      const handoff = options.brief.match(/^Handoff: (HX-\d+)$/m)[1];
-      const current = await readFile(copiedTask, "utf8");
-      const edited = await editPlan(current, { copiedTask, handoff, options, ...api });
-      if (typeof edited === "string") await writeFile(copiedTask, edited);
-      const special = await reach("corrected");
-      return (
-        special ?? {
-          outcome: "done",
-          value: `Plan updated.\n\n${summaryText(handoff, { work: "- Tightened scope and plan steps.", evidence: "- Checked codebase files." })}`,
-        }
-      );
-    }
-
-    const handoff = options.brief.match(/^SPARTAN-HANDOFF: (HX-\d+)$/m)[1];
-    if (!given.has(handoff)) given.set(handoff, left.shift());
-    await reach("start");
-    await api.wait();
-    await api.wait();
-    const special = await reach("working");
-    const lines = options.brief.match(/^SPARTAN-(HANDOFF|EXECUTION): .*$/gm).join("\n");
-    return special ?? { outcome: "done", value: `${body}\n\n${lines}\nSPARTAN-VERDICT: ${given.get(handoff)}\n` };
-  };
-}
-
-function defaultPlanEdit(text, { handoff }) {
-  return text.replace("Add the workflow and its tests.", `Add the workflow and its tests (resolved ${handoff}).`);
-}
-
-async function makePlanProject(t, { task = {}, agents = planAgentsFile(), worktree = false } = {}) {
-  const project = await makeProject(t, { agents, worktree });
-  await project.writeTask(planTaskText(task));
-  const planRepliesFolder = path.join(project.opsRoot, ".spartan-t3code", "plan", "0002");
-  return {
-    ...project,
-    planRepliesFolder,
-    planReplies: async () => (await readdir(planRepliesFolder).catch(() => [])).sort(),
-  };
-}
 
 describe("spartan-plan-review end to end", { concurrency: 4 }, () => {
   it("takes a pending plan review through correction and re-review to approval, with no kept state and new conversations per stage", async (t) => {
@@ -193,6 +132,38 @@ describe("spartan-plan-review end to end", { concurrency: 4 }, () => {
       const allIds = [...planServer.threads.keys(), ...implServer.threads.keys()];
       assert.equal(new Set(allIds).size, allIds.length, `${label}: no thread reused across workflows`);
     }
+  });
+});
+
+describe("another reviewer of the plan, and a plan that changed after its approval", { concurrency: 2 }, () => {
+  it("Codex reviews the plan of Claude Code, through review, correction and approval, in the mode of its host", async (t) => {
+    const project = await makePlanProject(t, { agents: planAgentsFile({ reviewerPlan: "Codex | example | gpt-6.3-astra | high" }), task: { handoff: planEnvelope("HX-001", { host: "Codex" }) } });
+    const server = createServer({ agent: planStandIns({ verdicts: ["CHANGES_REQUESTED", "APPROVED"] }), profiles: PLAN_PROFILES });
+    const run = await server.startPlan(project.input);
+    assert.equal(run.status, "completed", run.detail);
+    assert.deepEqual(
+      [...server.threads.values()].map(({ thread, options }) => [thread.title, thread.runtimeMode, thread.providerInstanceId, options.model.options[0].id, options.project]),
+      [
+        ["reviewer.plan (codex astra)", "auto-accept-edits", "codex-instance", "reasoningEffort", project.copy],
+        ["planner (claude opus)", "auto", "claude-instance", "effort", project.copy],
+        ["reviewer.plan (codex astra)", "auto-accept-edits", "codex-instance", "reasoningEffort", project.copy],
+      ],
+    );
+    const text = await project.readTask();
+    assert.deepEqual(parseTask(text).problems, []);
+    assert.deepEqual(planHeadingsOf(text), ["### Plan review 1 of 3, HX-001: CHANGES_REQUESTED", "### Plan review 2 of 3, HX-002: APPROVED"]);
+    assert.match(sectionText(text, "Review"), /Execution: Codex through T3 Code, gpt-6\.3-astra, high effort, vendor OpenAI, read-only\./);
+  });
+
+  it("a plan that a person returned to planning after its approval is reviewed again, as the next number", async (t) => {
+    const project = await makePlanProject(t, { task: { accepted: "HX-002", next: "HX-003", entries: ["### Plan review 1 of 3, HX-001: APPROVED"], limits: [PLAN_FREEZE] } });
+    const server = createServer({ agent: planStandIns({ verdicts: ["CHANGES_REQUESTED", "APPROVED"] }), profiles: PLAN_ONLY_PROFILES });
+    const run = await server.startPlan(project.input);
+    assert.equal(run.status, "completed", run.detail);
+    const text = await project.readTask();
+    assert.deepEqual(planHeadingsOf(text), ["### Plan review 1 of 3, HX-001: APPROVED", "### Plan review 2 of 3, HX-003: CHANGES_REQUESTED", "### Plan review 3 of 3, HX-004: APPROVED"]);
+    const { meta, problems } = parseTask(text);
+    assert.deepEqual([problems, meta.task_type, meta.next_role, meta.next_handoff_id], [[], "implementation", "implementer", "HX-005"]);
   });
 });
 
@@ -657,7 +628,7 @@ describe("limits, manual reviews, arbitration, blocks and stops", { concurrency:
 
   it("stops on unsupported rows, equal vendors, missing account, and pending request (with 15s reviewer pause)", async (t) => {
     const badCases = [
-      ["unsupported reviewer.plan", planAgentsFile({ reviewerPlan: "Codex | example | gpt-6.3-astra | high" }), PLAN_PROFILES, "route"],
+      ["unsupported reviewer.plan", planAgentsFile({ reviewerPlan: "Grok Build | example | grok-4.7 | high" }), PLAN_PROFILES, "route"],
       ["equal vendors", planAgentsFile({ reviewerPlan: "Antigravity | example | claude-opus-5-6 | high" }), PLAN_PROFILES, "route"],
       ["missing Antigravity account", planAgentsFile(), { default: "example", profiles: { example: { "Claude Code": "c1" } } }, "account-profile"],
     ];

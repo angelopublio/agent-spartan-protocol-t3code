@@ -2,7 +2,7 @@
 
 Use the [Agent Spartan Protocol](https://github.com/angelopublio/agent-spartan-protocol) with [T3 Code](https://github.com/pingdotgg/t3code).
 
-This project is at an early stage. It has two workflows, which conduct the plan review and the implementation review of a Spartan task.
+This project is at an early stage. It has two workflows, which conduct the plan review and the implementation review of a Spartan task. With the line `Implementation start: automatic` in the project's `AGENTS.md`, one run goes from the plan review to the end of the implementation review, and also [starts the implementation](#from-the-approval-to-the-implementation).
 
 Coding agents working in this repository follow [AGENTS.md](AGENTS.md).
 
@@ -10,11 +10,11 @@ Coding agents working in this repository follow [AGENTS.md](AGENTS.md).
 
 You start a run for one named task whose plan is waiting for a review. The run then goes on by itself:
 
-1. Antigravity reviews a disposable copy in Auto, and the workflow stores the reply in `.spartan-t3code/plan/NNNN/`.
+1. The bound reviewer (Antigravity or Codex) reviews a disposable copy, and the workflow stores the reply in `.spartan-t3code/plan/NNNN/`.
 2. `CHANGES_REQUESTED` below the limit: Claude Code corrects only `Scope`, `Out of Scope`, `Acceptance Criteria` and `Implementation Plan` in a new copy. The workflow checks that nothing else changed and writes the review entry, the four sections, `Work Completed`, `Evidence` and the next review handoff in one write. Back to 1.
 3. `CHANGES_REQUESTED` at the limit: the workflow records the review and issues the shipped read-only arbiter handoff for `arbiter.plan`, which you start. Without `arbiter.plan`, or when a `manual` limit starts next or a lower limit is already exhausted, it records the review and blocks the task.
 4. `BLOCKED`: the workflow records the review without a number and blocks the task. A valid `BLOCKED` from the planner also records the review and blocks the task with the planner's reason.
-5. `APPROVED`: the workflow records the review, sets `task_type: implementation` and `phase: implementing`, issues the writable implementer handoff from the `implementer` row, notifies you and ends. It starts no implementer and no arbiter.
+5. `APPROVED`: the workflow records the review, sets `task_type: implementation` and `phase: implementing`, and issues the writable implementer handoff from the `implementer` row. With `Implementation start: manual`, or no such line, it notifies you and ends, and you start the implementer. With `automatic`, the run [goes on to the implementation](#from-the-approval-to-the-implementation). It never starts an arbiter.
 
 The workflow keeps no state file and no profile record between runs. Each reply filename includes the handoff, the beginning of the hash of the reviewed task text, and the effective review limit.
 
@@ -24,7 +24,7 @@ The workflow keeps no state file and no profile record between runs. Each reply 
 | No reply, and no other review fits | Stop without writing |
 | A reply for another text of the task | Stop with `task-changed`; restore that text or adopt the reply by hand |
 | A reply for another effective limit | Stop with `state`; reconcile the limit or adopt the reply by hand |
-| `APPROVED` | Record it, move the task to implementation, issue the implementer handoff, notify and end |
+| `APPROVED` | Record it, move the task to implementation and issue the implementer handoff. Then notify and end with `manual`, or start the implementation with `automatic` |
 | `CHANGES_REQUESTED` below the limit | Correct the four sections in a new copy, then record the review, correction and next handoff in one write |
 | `CHANGES_REQUESTED` at the limit | Record it and issue the arbiter handoff (or block when no arbiter is bound, a `manual` limit starts next, or a lower limit is already exhausted) |
 | `BLOCKED` | Record it without a number and block |
@@ -37,9 +37,30 @@ t3 workflow start spartan-plan-review \
   --input '{"repository": "<absolute path of the code repository>", "task": "0002"}'
 ```
 
-Add `"confirmedLimit": 5` (or `"manual"`) when the task records a plan limit change that is yours. A limit change added during a plan review is not accepted: the reply is refused with `original-changed`.
+Add `"confirmedLimit": 5` (or `"manual"`) when the task records a plan limit change that is yours. It is the limit of the plan only, also in an automatic run. A limit change added during a plan review is not accepted: the reply is refused with `original-changed`.
 
-**What it does not detect, and ways on after a stop.** Because Antigravity reviews in Auto and Claude Code corrects in Auto, either agent could write outside the copy; on every stop, interruption or cancellation of a plan stage, the workflow compares the code repository, the task and the stored replies against the snapshot from before the stage (or says when comparison was unavailable), and detects no changes in other folders. A run ends by [the same rule](#when-a-run-stops) as the implementation review, with no pause after a planner, and it too stops with `interrupted` when [T3 Code goes down](#when-t3-code-goes-down). Before starting a new run after a stop, interruption or cancellation, check in T3 Code that the old conversation has ended, because this workflow does not confirm it. A new run reuses a stored reply for the same task text and effective limit, and makes an unfinished correction again from the beginning. After a block, an arbiter handoff, a limit mismatch or a `task-changed` stop, handle the task by hand (or restore the reviewed task text).
+**A plan that changed after its approval** can be reviewed again. Return the task to planning by hand: `status: active`, `task_type: planning` and `phase: planning` in the frontmatter, the changed plan, and a new read-only handoff for the reviewer, with the next `HX-NNN`. Keep the entries of `## Review`. The run makes the next review under the same limit, and an approval ends as any other. A task with an arbitration of the plan or an implementation entry is not reviewed again.
+
+**What it does not detect, and ways on after a stop.** Because the reviewer and Claude Code work without asking you first, either agent could write outside the copy; on every stop, interruption or cancellation of a plan stage, the workflow compares the code repository, the task and the stored replies against the snapshot from before the stage (or says when comparison was unavailable), and detects no changes in other folders. A run ends by [the same rule](#when-a-run-stops) as the implementation review, with no pause after a planner, and it too stops with `interrupted` when [T3 Code goes down](#when-t3-code-goes-down). Before starting a new run after a stop, interruption or cancellation, check in T3 Code that the old conversation has ended, because this workflow does not confirm it. A new run reuses a stored reply for the same task text and effective limit, and makes an unfinished correction again from the beginning. After a block, an arbiter handoff, a limit mismatch or a `task-changed` stop, handle the task by hand (or restore the reviewed task text).
+
+### From the approval to the implementation
+
+The line `Implementation start` under `## Spartan tasks` in `AGENTS.md` says who starts the first implementation: you, with `manual` or no line, or the run that recorded the approval, with `automatic`. That run then goes on by itself, and notifies you once, at the end or when it stops:
+
+1. It writes the account profile record of the task.
+2. The bound implementer implements the approved plan in your real checkout, in a new conversation.
+3. The workflow checks that round [as it checks a correction](#what-is-checked-and-what-is-not), adds the work and the evidence to the task and issues the first implementation review.
+4. The [implementation review](#implementation-review-workflow) goes on in the same run, as described below, up to the end of the closing round.
+
+**Only the run that recorded the approval starts the implementer.** When it stops before the implementation is in the task, [you finish it by hand](#when-a-run-stops). A plan that an arbiter or you approve is also implemented by hand.
+
+**What is checked before the first plan agent.** An automatic run stops at once for everything that stops an implementation review when it starts: the two rows of the implementation, `Mid-task changes allowed`, the accounts of both hosts and the account profile record. It also stops, with `state`, when a reply of an implementation review is already stored for the task, because that reply could take the place of the first review. It looks for one again right before the first implementer and right before the first review, and leaves the reply where it is, for you to look at. It also compares the account profile record again right before the first implementer. It does not go on in manual mode instead. A host that is not signed in, or an Auto that is not available, shows only when its agent starts.
+
+**Your changes must be committed.** An automatic run looks at the code repository when it starts, and again right before the first implementer. If a change is not committed, it stops with `uncommitted`, names up to ten of the files, as many as the notification has room for, and counts the others, because the reviewer would take your change for a part of the implementation. A change is a tracked file that differs from `HEAD`, staged or not, or an untracked file that Git does not ignore. An edit of `AGENTS.md` counts too, also the one that adds this line. Manual mode has no such check.
+
+**The plan may change before you see it.** With `automatic`, the plan that is implemented may not be the plan that you read. When the reviewer asks for changes, the planner corrects the plan, the reviewer approves it, and the implementation starts before you see that final version. To read it first, set the line to `manual` before you start the plan review: the run reads the line once, when it starts.
+
+**The time limit.** The first implementation has three hours, as a correction has, and no setting changes that. The limit is there because an agent can get stuck: one that is too short cuts good work, and one that is too long only delays the notice of a stuck agent.
 
 ## Implementation review workflow
 
@@ -59,6 +80,8 @@ A run never goes on after T3 Code went down, and never from the middle of a roun
 ### Before you use it
 
 **Run it only on tasks and repositories that you trust, and review the changes before you commit them.** The implementer writes in your real checkout, in Auto, and both agents read everything in the task and in the project. A text there that was written to mislead an agent may do so. The workflow itself never commits or pushes.
+
+**Work on one task at a time in each repository, and commit the changes of a task before you start the next one.** Once two tasks have changed the same file, no commit can separate them, and the reviewer cannot tell whose change it is.
 
 **What it guarantees.** The results described here hold for task files in the normal format of Spartan 1.4.0:
 
@@ -85,13 +108,14 @@ Each project gets one folder `<name>-<hash>` below `~/.cache/spartan-t3code`, wh
 - macOS. On other systems there is no desktop notification.
 - T3 Code 0.1.18, with Workflows on (Settings, Labs).
 - **"Continue threads after restarts" off** in T3 Code (Settings, Maintenance), for all projects and for each one. It is on until you turn it off. With it on, T3 Code resumes an agent by itself after a crash, while the run has ended and you go on with the task, and two agents could change the same files. The run [checks this setting](#the-restart-setting) and does not start an agent while it is on.
-- The active hosts for the workflow you run signed in to T3 Code with the Spartan skill available, and with Auto available where the pairings table uses `auto`. Unused hosts need neither a login nor a profile mapping.
+- The active hosts for the workflow you run signed in to T3 Code with the Spartan skill available, and with Auto available where the pairings table uses `auto`. Unused hosts need neither a login nor a profile mapping. With `Implementation start: automatic`, a plan review run needs the hosts and the profile mappings of both workflows from the start.
   - For Antigravity, make the Spartan skill available once (in `~/.gemini/config/skills` or configured via `skills.json`). The workflow does not scan skill directories at launch; the reviewer and closing briefs invoke the skill, while the correction briefs do not use a skill command.
 - A code repository with an `AGENTS.md` that has:
   - an `## Agent hosts` table with an `Account profile` column declaring the active rows for the workflow you run;
   - `Review cycles: <number>` under `## Spartan tasks`;
-  - optionally, `Mid-task changes allowed: <value>` in the same section, with `none`, `hosts` or `hosts and account profile`. No line means `none`. It says what may change between two runs of the same task in the implementation review: nothing, the hosts, or the hosts and the account profile. A run that is going on keeps what it started with. Models and efforts are free with every value. [Account profiles](#profile-setup-and-continuity) has what each value does.
-- An account profiles registry at `~/.spartan-account-profiles/profiles.json` mapping each profile alias to opaque T3 Code provider instance IDs for the active hosts of the workflow you run (`Antigravity` and `Claude Code` for plan review; `Codex` and `Claude Code` or `Antigravity` for implementation review).
+  - optionally, `Mid-task changes allowed: <value>` in the same section, with `none`, `hosts` or `hosts and account profile`. No line means `none`. It says what may change between two runs of the same task in the implementation review: nothing, the hosts, or the hosts and the account profile. A run that is going on keeps what it started with. Models and efforts are free with every value. [Account profiles](#profile-setup-and-continuity) has what each value does;
+  - optionally, `Implementation start: <value>` in the same section, with `automatic` or `manual`. No line means `manual`. Only `spartan-plan-review` reads it. See [From the approval to the implementation](#from-the-approval-to-the-implementation).
+- An account profiles registry at `~/.spartan-account-profiles/profiles.json` mapping each profile alias to opaque T3 Code provider instance IDs for the active hosts of the workflow you run (`Antigravity` or `Codex`, and `Claude Code`, for plan review; `Codex` and `Claude Code` or `Antigravity` for implementation review).
 - The task files in a folder outside the code repository, the operations root, at `spartan/tasks/NNNN-<slug>.md`. See [Where the tasks live](#where-the-tasks-live).
 - No Git submodule and no other repository inside the checkout, unless Git ignores it.
 
@@ -118,17 +142,18 @@ Add an `## Agent hosts` section to the code repository's `AGENTS.md` with the si
 - **Model**: the model identifier as T3 Code names it.
 - **Effort**: the effort level passed to the model.
 
-Only these roles start by themselves: `reviewer.plan`, and `planner` only for plan corrections; `reviewer.implementation`, and `implementer` only for implementation corrections and closing. A person starts the first plan, the first implementation and each arbiter.
+Only these roles start by themselves: `reviewer.plan`, and `planner` only for plan corrections; `reviewer.implementation`, and `implementer` only for implementation corrections and closing. With `Implementation start: automatic`, the `implementer` also starts by itself for the first implementation. A person starts the first plan and each arbiter and, without that line, the first implementation.
 
 ### Supported agent host pairings
 
-Switch a project's implementer between `Claude Code` and `Antigravity` by changing the `implementer` row of its `## Agent hosts` table before the first run of a task. With `Mid-task changes allowed: hosts` or `hosts and account profile`, you can also change it between two runs of the same task. `Codex` reviews both implementation pairings. For plan review, `Antigravity` reviews `Claude Code`.
+Switch a project's implementer between `Claude Code` and `Antigravity` by changing the `implementer` row of its `## Agent hosts` table before the first run of a task. With `Mid-task changes allowed: hosts` or `hosts and account profile`, you can also change it between two runs of the same task. `Codex` reviews both implementation pairings. For plan review, `Antigravity` or `Codex` reviews `Claude Code`. The plan review keeps no record, so the `reviewer.plan` row may change between any two runs, when no stored plan reply waits to be recorded.
 
 Commit an edit of `AGENTS.md` alone before the new run. The reviewer gets your uncommitted work, so it would see that edit as a part of the implementation. Change the host, the model or the effort of the `reviewer.implementation` row only when no stored reply waits to be recorded, because a reply is compared with that row when it is recorded.
 
 | Binding | Host | Model vendor | Effort option | Runtime mode | Handoff invocation |
 | --- | --- | --- | --- | --- | --- |
 | `reviewer.plan` | `Antigravity` | `Google` (`gemini-*`) | `thought_level` | `auto` | Prose naming the `spartan` skill |
+| `reviewer.plan` | `Codex` | `OpenAI` | `reasoningEffort` | `auto-accept-edits` | `$spartan` |
 | `planner` | `Claude Code` | `Anthropic` | `effort` | `auto` | `/spartan` |
 | `reviewer.implementation` | `Codex` | `OpenAI` | `reasoningEffort` | `auto-accept-edits` | `$spartan` |
 | `implementer` | `Claude Code` | `Anthropic` | `effort` | `auto` | `/spartan` |
@@ -137,7 +162,7 @@ Commit an edit of `AGENTS.md` alone before the new run. The reviewer gets your u
 - **Vendor independence.** `Codex` fixes vendor `OpenAI` and `Claude Code` fixes vendor `Anthropic`. Multi-vendor `Antigravity` resolves `gemini-*` models to `Google` and `claude-*` models to `Anthropic`; any other model name on `Antigravity` stops with `route` as an unresolved vendor. Same-vendor pairings (such as `Antigravity` running a `claude-*` model to review `Claude Code`) are refused before either agent starts, with no override.
 - **Unsupported hosts and pairings.** Any other active host or pairing stops with `route` before either agent starts or the task advances. The refusal message names the affected binding, the declared host, the reason and the supported choice.
 - **Effort options.** The workflow passes the table's model and effort explicitly (`reasoningEffort` for `Codex`, `effort` for `Claude Code`, `thought_level` for `Antigravity`). Standard Gemini and Claude models on `Antigravity` accept `thought_level`, while models such as `gemini-pro-orchestrator*` advertise no selectable options; omitted default options are valid.
-- **No automatic arbiter.** Neither workflow starts an arbiter. When a plan reaches its review limit with changes still requested and `arbiter.plan` is declared, `spartan-plan-review` issues the shipped read-only arbiter handoff for you to start (otherwise, or when a `manual` limit starts next or a lower limit is already exhausted, it blocks the task); when an implementation reaches its review limit, `spartan-implementation-review` blocks the task for you to decide.
+- **No automatic arbiter.** Neither workflow starts an arbiter. When a plan reaches its review limit with changes still requested and `arbiter.plan` is declared, `spartan-plan-review` issues the shipped read-only arbiter handoff for you to start (otherwise, or when a `manual` limit starts next or a lower limit is already exhausted, it blocks the task); when an implementation reaches its review limit, `spartan-implementation-review` blocks the task for you to decide, and you may ask the arbiter bound in `arbiter.implementation` yourself, as the row `limit-reached` [below](#when-a-run-stops) says.
 
 ### Account profiles
 
@@ -192,7 +217,7 @@ The name is only an alias: it holds no account or credential. Anyone who can see
   Another value, or two lines, stops with `route`. With every value, an alias that is not registered, a host without an ID and a pairing that is not supported still stop the run. Moving the same alias between sources (`table`, `machine`) is allowed with every value and shows the new source. Unrelated edits to other profiles or unused hosts also pass.
 - **The record follows the change.** A run that goes on with something that differs from the record writes it again, whole, at its first action. So the record says what the last run used. When you change the value between two runs, the next run compares that record under the new value: a narrower one holds the task to the last run, and a wider one lets the next change through. One run with `hosts and account profile` also replaces a record that was lost or cannot be read.
 - **What the wider values no longer notice.** With `hosts`, the ID of a new host has nothing to be compared with the first time, so a wrong account there goes on with no stop. With `hosts and account profile`, so does a wrong name that is registered, a blank column after the default of your machine changed, or an alias that now has other accounts. Look at the profile name in the title and in the notifications of the run.
-- **No record for plan reviews.** `spartan-plan-review` resolves the profile once at entry, keeps no profile record between runs and does not read the line.
+- **No record for plan reviews.** `spartan-plan-review` resolves the profile once at entry, for both sides of an automatic run from one reading of `AGENTS.md` and `profiles.json`, keeps no profile record between runs and does not read the line `Mid-task changes allowed`. With `Implementation start: automatic`, it also does what an implementation review does: it reads that line and compares the record when it starts, before any agent. Right before the first implementer it compares the record again, with what it selected when it started, and writes it when it is missing or differs in a way that the line allows.
 
 ### Where the tasks live
 
@@ -250,7 +275,7 @@ t3 workflow start spartan-implementation-review \
   --input '{"repository": "<absolute path of the code repository>", "task": "0002"}'
 ```
 
-Add `"confirmedLimit": 5` to the input when the task records a change of a review limit. It is the latest implementation limit, and giving it says that the change is yours. When that limit is `manual`, add `"confirmedLimit": "manual"`. Under a manual limit, the run still records a stored reply, and makes the closing round if that reply is `APPROVED`. It starts no new review and no correction.
+Add `"confirmedLimit": 5` to the input when the task records a change of a review limit. It is the latest implementation limit, and giving it says that the change is yours. When that limit is `manual`, add `"confirmedLimit": "manual"`. Under a manual limit, the run still records a stored reply, and makes the closing round if that reply is `APPROVED`. It starts no new review and no correction. An automatic run that began with the plan review has no confirmed implementation limit, because its `confirmedLimit` is the one of the plan. On a task that records a change of the implementation limit, it stops after the first implementation, and you start this run with that limit.
 
 Once the account profile is verified, the run shows as `sp-0002 <task id> [<alias>, <source>]` (or `sp-0002 [<alias>, <source>]` when `id` is absent or blank). Before selection, or when selection fails, the title omits the profile suffix. Each agent also has a small run of its own, whose stage and thread titles use the exact route binding (`reviewer.implementation` or `implementer`), because a run cannot see that its agent is waiting for an approval, but it can watch and cancel another run. Do not start, resume or cancel those yourself: cancel the main run instead.
 
@@ -261,12 +286,13 @@ While a run goes on, leave the task and the code alone. The one change allowed i
 | When | What changes |
 | --- | --- |
 | A review ends | Its entry in `## Review`, with the reviewer's text unchanged inside a code block. The `Verdict:` line, the metadata, the frozen limit if there is none yet, `## Next Action` and `## Next Handoff` |
+| The first implementation of an automatic run ends | `## Work Completed` and `## Evidence`, as the implementer reported them, the metadata, `## Next Action` and the handoff of the first implementation review |
 | A correction ends | `## Work Completed` and `## Evidence`, as the implementer reported them, the metadata, `## Next Action` and the handoff of the next review |
-| No other review fits, the reviewer returned `BLOCKED`, or the implementer could not finish the correction | The same record, with the task blocked for the human and the reason in `## Blockers` |
+| No other review fits, the reviewer returned `BLOCKED`, or the implementer could not finish the implementation or the correction | The same record, with the task blocked for the human and the reason in `## Blockers` |
 
 Every other byte stays as it was. Each write goes to a temporary file in the same folder, which then takes the place of the task. Right before it, the workflow compares the task with the version it read, and stops if they differ. A crash in the middle of a write may leave a file named `.<file name>.<random id>.tmp` in that folder. The workflow never reads or removes it, because a name does not prove whose it is, and you can delete it.
 
-The implementer edits the task only in the closing round. A correction ends with a summary in a fixed form, `DONE` or `BLOCKED`, with the work and the evidence. Its labels start their lines, once each and in order, with nothing between the first two, and no other line of it starts with `SPARTAN-`. A summary in any other form blocks the task.
+The implementer edits the task only in the closing round. A first implementation and a correction end with a summary in a fixed form, `DONE` or `BLOCKED`, with the work and the evidence. Its labels start their lines, once each and in order, with nothing between the first two, and no other line of it starts with `SPARTAN-`. A summary in any other form blocks the task.
 
 ### The closing round
 
@@ -367,13 +393,14 @@ The result of the run and a desktop notification name the task, the handoff, the
 
 **A run ends in one way.** When it stops in a stage, when you cancel it or when T3 Code goes down, the run ends its agent. After a reviewer or an implementer that had started, it pauses 15 seconds. Then it compares the code, the task and the stored replies with what was there before the stage, and tells you what changed. It writes nothing in the task and starts no other agent. It does not confirm that the agent ended, so look at the conversation before you go on.
 
-**A new run starts from the task and the stored replies.** Nothing tells it what an earlier run was doing. It makes a pending review, or records the reply that is already stored for it, with no other review. An implementer starts only in the run that recorded the review before it, so a new run never starts one for a correction that is open or for an approval that is already recorded.
+**A new run starts from the task and the stored replies.** Nothing tells it what an earlier run was doing. It makes a pending review, or records the reply that is already stored for it, with no other review. An implementer starts only in the run that recorded the review before it, the approval of a plan included, so a new run never starts one for a correction that is open or for an approval that is already recorded.
 
-After you deal with the cause, an implementation review goes on by where it stopped:
+After you deal with the cause, an implementation review goes on by where it stopped. So does an automatic run, once it recorded the approval of the plan:
 
 | Where the run stopped | What is on disk | What you do |
 | --- | --- | --- |
 | Before any agent | The run wrote nothing | Correct what the notification names, and start a new run |
+| From the approval of the plan to the end of the first implementation | The plan is approved, and the implementer handoff is pending, as `manual` leaves it. The code may have a part of the work, and the account profile record may be written | If an implementer started, check that its conversation ended and read its answer. Look at the changes in the code. Finish the implementation: in that conversation, by starting the pending handoff by hand in the implementer, or yourself. Have `## Work Completed`, `## Evidence` and the handoff of the first review written in the task, and start `spartan-implementation-review`, which reviews. Before that, a new run of either workflow stops and starts no agent |
 | In a review | The task has its pending review, and no reply is stored | Check that the conversation ended, and start a new run. It reviews again |
 | After the reply was stored | The reply, and the task with its pending review | Start a new run. It records the reply |
 | In a correction, also before its agent started | The review is recorded. The task is active and has no handoff. The code may have a part of the corrections | Check that the implementer's conversation ended and read its answer. Then finish the round by hand, and start a new run, which reviews. Before that, a new run stops with `unfinished` |
@@ -383,7 +410,7 @@ After you deal with the cause, an implementation review goes on by where it stop
 
 **Finish the round by hand** means:
 
-1. Look at the changes in the code, and finish the corrections: in the same conversation, with an implementer that you start on the task, or yourself.
+1. Look at the changes in the code, and finish the implementation or the corrections: in the same conversation, with an implementer that you start on the task, or yourself.
 2. Note them in `## Work Completed` and `## Evidence`.
 3. If the task is blocked, clear the block: `status: active`, and "None." in `## Blockers`. The workflow never clears one.
 4. Issue the handoff of the next review, in the frontmatter and in `## Next Handoff`. After an approval there is no other review: complete the task, or issue the work that is left.
@@ -393,23 +420,24 @@ The table of codes says what to do about the cause. Then go on as above.
 | Code | Why | What to do |
 | --- | --- | --- |
 | `settings` | The input, a local setting or a folder is wrong, a path is not absolute, or "Continue threads after restarts" is on or cannot be read | Correct it, or turn that setting off |
-| `route` | The `## Agent hosts` table is missing or invalid, has incomplete or mixed `Account profile` cells, binds an unsupported host or pairing, uses an unrecognized model vendor on `Antigravity`, or pairs two routes from the same vendor. Or the line `Mid-task changes allowed` has another value or is there twice | Correct the table or the line |
+| `route` | The `## Agent hosts` table is missing or invalid, has incomplete or mixed `Account profile` cells, binds an unsupported host or pairing, uses an unrecognized model vendor on `Antigravity`, or pairs two routes from the same vendor. Or the line `Mid-task changes allowed` or `Implementation start` has another value or is there twice | Correct the table or the line |
+| `uncommitted` | An automatic run found changes in the code repository that are not committed | Before any agent: commit or put away the files that the notification names, or set `Implementation start` to `manual`, and start a new run. After the approval of the plan: commit or put them away, and go on by the row "From the approval of the plan" above. No implementer started |
 | `account-profile` | `~/.spartan-account-profiles/profiles.json` is missing, unreadable, malformed, has duplicate keys or has an unsupported top-level key; the selected alias is not registered; an active host (`Codex`, `Claude Code` or `Antigravity`) is missing from that profile; or both active roles share the same provider instance ID | Correct the registry or the selected profile name, then start a new run |
 | `account-profile-changed` | The last run of the task used another alias, another host or another provider instance ID, and the line `Mid-task changes allowed` does not allow that change. Or `.spartan-t3code/NNNN-account-profile.json` is invalid, has duplicate keys, belongs to another task path or is missing while replies are already stored | Put back the alias, the hosts and the IDs, or allow the change with that line, and start a new run |
 | `task` | The task is not an active implementation task | Check `status` and `task_type`. If the task is blocked, decide and finish the round by hand |
 | `entries` | A Review heading, a limit record or the frontmatter cannot be read, contradicts the others, or an earlier one is gone | Correct or restore it by hand |
 | `handoff` | The pending handoff is not a review, its copies disagree, a line of it is not in its form or is there twice, or an accepted handoff is still in the task | Correct the handoff |
-| `state` | The task and the stored replies disagree, or nothing is left for the workflow, as after an approval that an earlier run recorded | Put them in agreement and start a new run. If nothing is left, no run is needed: a closing handoff that is still pending is yours to start |
+| `state` | The task and the stored replies disagree, a round of the implementer changed the stored replies, an automatic run found an implementation reply before its first implementation or before the first review of it, or nothing is left for the workflow, as after an approval that an earlier run recorded | Put them in agreement and start a new run. From the approval of the plan to the end of the first implementation, go on by that row above. If nothing is left, no run is needed: a closing handoff that is still pending is yours to start |
 | `confirmation` | The task records a limit change that this run did not confirm | Start with `confirmedLimit`, if the change is yours |
 | `limit-changed` | A limit change was added while the run was going on | Start with the new `confirmedLimit`, if it is yours |
-| `limit-reached` | No other review fits. No arbiter is used for the implementation | Accept the task, end it, or allow more reviews: record the limit change, finish the round by hand if no review is pending, and start the new run with that limit as `confirmedLimit` |
+| `limit-reached` | No other review fits. The workflow starts no arbiter | Accept the task, end it, or allow more reviews: record the limit change, finish the round by hand if no review is pending, and start the new run with that limit as `confirmedLimit`. Or [ask the bound arbiter](#ask-the-arbiter-of-the-implementation) |
 | `blocked` | The reviewer returned `BLOCKED`, which is recorded and not counted, or the implementer needs a decision of yours. It may have found a text that tries to change a fact of the round | Decide what blocks it, and finish the round by hand |
 | `task-changed` | Another hand changed the task, and the workflow wrote nothing in it | Look at what changed |
 | `copy` | The reviewer's copy could not be made | Correct its folder |
 | `reply-refused` | The reply does not end with the three expected lines, or names another handoff or route | Read the kept reply |
 | `original-changed` | The task, the code, the index or a ref changed during a review | Undo or keep the change, and start a new run. It uses the stored reply, if there is one |
 | `copy-changed` | A file under review changed in the reviewer's copy | Check whether a test rewrites it |
-| `unfinished` | The corrections of a review that an earlier run recorded are not finished, the summary of a correction is not valid, or the closing round did not end in one of its three ways | Read the thread, the task and the code |
+| `unfinished` | The first implementation of an approved plan is not in the task, the corrections of a review that an earlier run recorded are not finished, the summary of either is not valid, or the closing round did not end in one of its three ways | Read the thread, the task and the code |
 | `refs-changed` | `HEAD` or a Git ref changed during an implementer's round | Look at the commits and the refs |
 | `request` | An agent asked for an approval or an answer, also when T3 Code says that it ended. Nobody answered | Read it in the thread, and allow it in advance or do it yourself |
 | `mode` | The thread used a different provider instance, permission mode or model than expected, or Auto is not available | Check the thread and the account |
@@ -417,6 +445,12 @@ The table of codes says what to do about the cause. Then go on as above.
 | `agent-failed` | A usage limit, a time limit or another failure of the agent | Read the thread, and wait until the cause is gone |
 | `interrupted` | T3 Code went down during the run | Read the conversation that the notification names, and check the task |
 | `unexpected` | Anything else, such as T3 Code not answering, or not showing the step, the thread, the tries or the open requests of an agent, whose answer is then not used | Read the run's steps |
+
+#### Ask the arbiter of the implementation
+
+After the last implementation review that fits, you can ask the arbiter bound in `arbiter.implementation` for a ruling on the findings of that review, by a direct request, read-only. Record the ruling below the last entry of `## Review`, under the heading `#### Arbitration ruling`, and the decision in `## Decisions`. Then clear the block and close the task by hand, or with an implementer that you start. No new run is needed.
+
+In `## Review`, no line of the ruling may be a heading with one to three `#`, or start with `Implementation review`, `Implementation arbitration`, `Plan review` or `Plan arbitration`, whatever Markdown marks come before those words. So a heading such as `#### Implementation arbitration` is not safe. Each of these stops the next run with `entries`.
 
 ### When T3 Code goes down
 
@@ -434,13 +468,15 @@ T3 Code 0.1.18 has no command that shows this setting. The workflow reads `userd
 
 ### What is checked, and what is not
 
-Checked after each review: that `HEAD`, the refs, the index, the files, the task and the stored replies of the original are as they were, and that no file under review changed in the copy. Checked after each round of the implementer: that `HEAD`, the refs and the stored replies did not change. After a correction, also that the task did not change. After the closing round, that nothing but the task changed, and that the task ended in one of the three ways above.
+Checked after each review: that `HEAD`, the refs, the index, the files, the task and the stored replies of the original are as they were, and that no file under review changed in the copy. Checked after each round of the implementer, the first implementation of an automatic run included: that `HEAD`, the refs and the stored replies, the ones of the plan included, did not change. After the first implementation and after a correction, also that the task did not change. After the closing round, that nothing but the task changed, and that the task ended in one of the three ways above.
 
 A stage that ends in any other way, such as a stop, a failure or a run that you cancel, is compared too: the code, `HEAD` and the refs, the task and the stored replies, after a pause of 15 seconds. The notification says what changed. The workflow does not confirm that the agent ended, so a change that comes after the pause is not told. When you cancel a run right after T3 Code came back, or when a file cannot be read, the notification says that nothing could be compared. In the first case the stage is not known any more, so it names the last agent that the run started and its conversation, or says what T3 Code did not show.
 
 When no handoff is pending, `## Next Handoff` names none. It holds a code block only if a line before the first one begins with `Non-binding suggestion`, and no block opens this same task, whatever the spaces, the case, the quotes or a `./` before its path. When one is pending, its two blocks agree with the frontmatter. The prompt of a handoff that was already accepted stays nowhere in the task, not even in a code block, except as a quote in `## Review` or with four or more spaces before it.
 
-An approval closes the review of the implementation. Only the run that recorded it starts the closing round. A new run after it starts nothing.
+An approval closes the review of the implementation. Only the run that recorded it starts the closing round. A new run after it starts nothing. In the same way, only the automatic run that recorded the approval of a plan starts its first implementation.
+
+An automatic run looks for changes that are not committed twice: when it starts, and right before its first implementer. A change that you make in between, when no stage or write of the plan review sees it, is found only at the second look, after the plan is approved.
 
 The reviewer's copy has every file of the checkout. The copied task is in a folder of its own there, `.spartan-ops`, or `.spartan-ops-2` and so on when the project already has that name. In that copy, a symbolic link that leads back to the checkout, the operations root or the Git directory leads to the same place in the copy instead. If Git tracks that link, the copy shows it as changed. Links to any other place stay as they are, and so do links to a folder that contains the original.
 

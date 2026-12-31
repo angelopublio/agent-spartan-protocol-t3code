@@ -9,6 +9,7 @@ import { addNotes, stop, STOP_CODES, stopMessage } from "../../src/stops.mjs";
 import { isOnlyLaterLimitChange, readMidTaskChanges } from "../../src/task-file.mjs";
 import { closingPrompt } from "../../src/task-text.mjs";
 import { setFields } from "../support/agents.mjs";
+import { planAgentsFile } from "../support/plan.mjs";
 import { addDecision, agentsFile, envelope, FREEZE, limitChange, replyText, TASK_PATH, taskText } from "../support/project.mjs";
 
 const project = readProject(agentsFile());
@@ -148,6 +149,66 @@ test("`Mid-task changes allowed` has three values, no line is `none`, and anythi
   }
   // It is read only in its own section.
   assert.equal(readMidTaskChanges(`${agentsFile()}\n## Another section\n\nMid-task changes allowed: hosts\n`), "none");
+});
+
+test("`Implementation start` is read for the plan only: its two values, no line, and what stops with `route`", () => {
+  const plan = (...start) => readProject(planAgentsFile({ start }), "plan");
+  assert.equal(plan().start, "manual", "no line");
+  for (const value of ["automatic", "manual"]) assert.equal(plan(value).start, value);
+  for (const start of [["automatic", "automatic"], ["automatic", "manual"], ["Automatic"], ["yes"], [""]]) {
+    stops(plan(...start), "route", /at most one line `Implementation start`, with one of these values: `automatic`, `manual`\./);
+    assert.equal(readProject(planAgentsFile({ start })).stop, undefined, "the implementation review does not read it");
+  }
+});
+
+// --- A task whose plan is approved and whose first implementation is not there ---
+
+const waits = { accepted: "HX-002", next: "HX-003", role: "implementer", handoff: envelope("HX-003", { role: "implementer", permission: "writable", host: "Claude Code" }) };
+const waiting = (task = {}) => setFields(taskText({ ...waits, ...task }), { phase: "implementing" });
+
+test("no new run starts the first implementer: it stops with `unfinished`, and says how to finish by hand", () => {
+  const decision = next({}, { text: waiting() });
+  stops(decision, "unfinished", /HX-003 is still pending.+starts no implementer/);
+  assert.deepEqual([decision.stop.handoff, decision.stop.at], ["HX-003", "implement"]);
+  // With a review of the implementation, it is no first implementation any more.
+  const reviewed = { accepted: "HX-004", next: "HX-005", entries: [entry(1, "HX-004", "CHANGES_REQUESTED")], limits: [FREEZE], handoff: envelope("HX-005", { role: "implementer" }) };
+  stops(next({}, { text: waiting(reviewed) }), "handoff", /not for a review/);
+});
+
+test("a limit change waits for the first review: before it the stop is `unfinished`, and with it `confirmation`", () => {
+  const limits = [FREEZE, limitChange(3, 5, 2, 0)];
+  for (const confirmed of [null, 3, 5]) stops(next({}, { text: waiting({ limits }), confirmed }), "unfinished", /HX-003 is still pending.+starts no implementer/);
+  stops(next({ limits }), "confirmation", /limit change that nobody confirmed/);
+  stops(next({ limits }, { confirmed: 3 }), "confirmation", /confirmed limit is 3/);
+  does(next({ limits }, { confirmed: 5 }), { action: "review", number: 1 });
+  // A reply that could take the place of the first review is still told first.
+  stops(next({}, { text: waiting({ limits }), replies: [reply("HX-004", "APPROVED")] }), "state", /HX-004 is not recorded/);
+});
+
+test("the next step at the first implementation goes on by hand, and only then with a run that reviews", () => {
+  const says = (code, options = {}) => stopMessage("0002", { ...stop(code, "Why.", { handoff: "HX-003", at: "implement" }).stop, command: "t3 again", ...options });
+  const way =
+    "Check in T3 Code that the implementer's conversation has ended, read its answer and look at the changes in the code. The plan is approved, and its implementer handoff is still pending in the task. Finish the implementation: in that conversation, by starting that handoff by hand in the implementer, or yourself. Have `Work Completed`, `Evidence` and the handoff of the first review written in the task, and only then start a run of `spartan-implementation-review`, which reviews. See \"When a run stops\" in the README. Command: t3 again";
+  for (const code of ["task-changed", "unfinished", "refs-changed", "request", "mode", "second-try", "agent-failed", "interrupted", "unexpected"]) {
+    assert.ok(says(code).endsWith(` ${way}`), code);
+  }
+  for (const code of ["entries", "handoff", "state", "account-profile-changed"]) assert.ok(says(code).endsWith(`Next step: Correct what the reason above names. ${way}`), code);
+});
+
+test("the two next steps of `uncommitted`: before any agent, and after the approval", () => {
+  const { stop: stopped } = stop("uncommitted", "Why.", { handoff: "HX-003" });
+  assert.equal(
+    stopMessage("0002", { ...stopped, phase: "plan" }),
+    "Task 0002, HX-003: stopped (uncommitted). Why. Next step: Commit or put away the changes that the reason above names, or set the line `Implementation start` to `manual`, and start a new run.",
+  );
+  const late = stopMessage("0002", { ...stopped, at: "implement" });
+  assert.match(late, /Next step: Commit or put away the changes that the reason above names\. No implementer started\. The plan is approved, .+start it by hand in the implementer, or implement the plan yourself\. .+only then start a run of `spartan-implementation-review`, which reviews\./);
+  assert.doesNotMatch(late, /spartan-plan-review|Implementation start/);
+});
+
+test("the limit names the way with the bound arbiter, beside the ones of a person", () => {
+  const message = stopMessage("0002", stop("limit-reached", "Why.").stop);
+  assert.match(message, /accept the task, end it, or allow more reviews\..+Or ask the arbiter bound in `arbiter\.implementation` by a direct request, read-only.+`#### Arbitration ruling`.+No new run is needed\./);
 });
 
 // --- Replies ---
@@ -313,7 +374,7 @@ test("no message is longer than what T3 Code shows, wherever the run stopped, an
   const command = `t3 workflow start spartan-implementation-review --key "again-$(date +%s)" --input '{"repository":"/${"folder/".repeat(14)}code","task":"0002"}'`;
   const profile = { alias: "example", source: "machine-implicit" };
   for (const code of STOP_CODES) {
-    for (const at of [null, "record", "review", "correct", "close", "blocked", "limit"]) {
+    for (const at of [null, "record", "implement", "review", "correct", "close", "blocked", "limit"]) {
       const { stop: stopped } = addNotes(stop(code, "y".repeat(5000), { handoff: "HX-004", at }), "z".repeat(5000));
       const message = stopMessage("0002", { ...stopped, command, profile });
       assert.ok(message.length < 2000, `${code} at ${at}: ${message.length}`);
