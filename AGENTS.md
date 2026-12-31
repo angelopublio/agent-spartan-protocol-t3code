@@ -22,7 +22,7 @@ This repository connects the [Agent Spartan Protocol](https://github.com/angelop
 | planner | Claude Code | personal | claude-fable-5-2 | high |
 | reviewer.plan | Antigravity | personal | gemini-4-neon | high |
 | arbiter.plan | Grok Build | personal | grok-4.7 | high |
-| implementer | Antigravity | personal | gemini-4-neon | high |
+| implementer | Claude Code | personal | claude-opus-5-6 | high |
 | reviewer.implementation | Codex | personal | gpt-6.3-astra | high |
 | arbiter.implementation | Grok Build | personal | grok-4.7 | high |
 
