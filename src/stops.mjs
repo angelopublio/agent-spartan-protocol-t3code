@@ -1,8 +1,10 @@
-// Every reason a run stops for, with what the human does about it. The README lists the same codes.
+// Every reason a run stops for, with what the human does about it. The page at `STOPS_PAGE` lists the same codes.
 
 import { formatProfileNote } from "./account-profiles.mjs";
 
-const SEE = 'See "When a run stops" in the README.';
+/** The page that explains every stop, by its path in this repository. */
+export const STOPS_PAGE = "docs/t3-code/when-a-run-stops.md";
+const SEE = `See \`${STOPS_PAGE}\` in the repository of this workflow.`;
 const FINISH = "finish the round by hand, clear the block and issue the handoff of the next review. After an approval, complete the task instead.";
 /** How much of a reason a message has room for. */
 export const REASON_LENGTH = 850;

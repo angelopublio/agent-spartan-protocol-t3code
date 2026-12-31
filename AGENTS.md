@@ -11,7 +11,7 @@ This repository connects the [Agent Spartan Protocol](https://github.com/angelop
 
 - Keep machine paths, account details, credentials, and task content out of this repository. It is public.
 - Commit, push, open a pull request, or merge only when the human asks for it.
-- Before each push, check that `README.md` matches the change: remove what no longer exists, and describe what is new.
+- Before each push, check that `README.md` and the pages of `docs/` match the change: remove what no longer exists, and describe what is new.
 - Create and edit files with the host's file-editing tool, not with shell commands.
 - Read files with the host's file-reading tool when it has one, not with shell commands.
 
@@ -46,9 +46,21 @@ In a task's `## Review`, each review and each arbitration of a plan is one headi
 ### Plan arbitration, HX-NNN: <APPROVED|CHANGES_REQUESTED|BLOCKED>
 ```
 
-`n` starts at 1 in each phase and has no gaps, and the section has no other `###` heading. Compaction may shorten the text below a heading, but never removes, merges or rewords the heading. The [README](README.md#review-entries) has the details and the form of a limit record.
+`n` starts at 1 in each phase and has no gaps, and the section has no other `###` heading. Compaction may shorten the text below a heading, but never removes, merges or rewords the heading. [Review entries](docs/reference/task-file.md#review-entries) has the details and the form of a limit record.
 
 When a review workflow started your round, it writes these entries itself. Edit the task file only if the round's prompt says so.
+
+## Documentation
+
+The documentation for the reader lives in `docs/`, one page for each question, and `README.md` stays a short entry that links to every page. Other tools read the folder, so each page keeps this form:
+
+- A frontmatter with only `title` and `description`, one sentence. No heading of the first level: sections start at `##`, and no two headings of a page have the same text.
+- The first paragraph answers the page's question. The exact details come after it.
+- Plain Markdown that GitHub renders: no MDX, no HTML, no alert or `:::` blocks, and only inline links.
+- A link to another page is relative and ends in `.md`, with an anchor when it needs one. A link to anything outside `docs/` is an absolute URL.
+- A condition, a limit or a warning has one home, and every other page links to it.
+
+Check the pages and their links with `node --test test/docs.test.mjs`.
 
 ## Tests
 

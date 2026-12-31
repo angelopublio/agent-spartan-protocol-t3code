@@ -1,6 +1,6 @@
 // Every way of writing a line that the workflow reads. Each one is read in its exact form, or the text is
-// refused with that line quoted, or README.md declares it out of scope. No line is ignored, and none
-// disappears.
+// refused with that line quoted, or docs/reference/task-file.md declares it out of scope. No line is
+// ignored, and none disappears.
 
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";

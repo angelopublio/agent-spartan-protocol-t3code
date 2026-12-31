@@ -188,7 +188,7 @@ test("a limit change waits for the first review: before it the stop is `unfinish
 test("the next step at the first implementation goes on by hand, and only then with a run that reviews", () => {
   const says = (code, options = {}) => stopMessage("0002", { ...stop(code, "Why.", { handoff: "HX-003", at: "implement" }).stop, command: "t3 again", ...options });
   const way =
-    "Check in T3 Code that the implementer's conversation has ended, read its answer and look at the changes in the code. The plan is approved, and its implementer handoff is still pending in the task. Finish the implementation: in that conversation, by starting that handoff by hand in the implementer, or yourself. Have `Work Completed`, `Evidence` and the handoff of the first review written in the task, and only then start a run of `spartan-implementation-review`, which reviews. See \"When a run stops\" in the README. Command: t3 again";
+    "Check in T3 Code that the implementer's conversation has ended, read its answer and look at the changes in the code. The plan is approved, and its implementer handoff is still pending in the task. Finish the implementation: in that conversation, by starting that handoff by hand in the implementer, or yourself. Have `Work Completed`, `Evidence` and the handoff of the first review written in the task, and only then start a run of `spartan-implementation-review`, which reviews. See `docs/t3-code/when-a-run-stops.md` in the repository of this workflow. Command: t3 again";
   for (const code of ["task-changed", "unfinished", "refs-changed", "request", "mode", "second-try", "agent-failed", "interrupted", "unexpected"]) {
     assert.ok(says(code).endsWith(` ${way}`), code);
   }
