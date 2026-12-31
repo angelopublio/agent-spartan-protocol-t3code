@@ -34,6 +34,7 @@ The implementation review workflow never starts an arbiter. When the implementat
 
 Review cycles: 3
 Mid-task changes allowed: hosts
+Implementation start: automatic
 
 Task files are written in English and live outside this repository, in the folder set by the local Git setting `spartan.opsRoot`. If it is not set, stop and ask the human.
 
