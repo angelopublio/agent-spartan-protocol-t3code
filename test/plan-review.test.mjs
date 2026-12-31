@@ -118,10 +118,8 @@ describe("spartan-plan-review end to end", { concurrency: 4 }, () => {
     assert.equal(server.projectAdds.length, 1);
     assert.equal(server.projectAdds[0].folder, project.copy);
 
-    // No state file, no account-profile record, no run metadata file.
-    for (const file of [project.stateFile, project.profileFile, project.runProfileFile]) {
-      assert.equal(await readFile(file, "utf8").catch(() => null), null, `${file} must not be created`);
-    }
+    // Only the replies are kept: no account profile record and no other file.
+    assert.deepEqual(await readdir(path.join(project.opsRoot, ".spartan-t3code")), ["plan"]);
     const stored = await project.planReplies();
     assert.equal(stored.length, 2);
     assert.match(stored[0], /^HX-001-[0-9a-f]{12}-limit-3-plan-review\.txt$/);
@@ -756,6 +754,34 @@ describe("crashes and cancellations in spartan-plan-review", { concurrency: 4 },
       assert.deepEqual(parseTask(await project.readTask()).problems, [], point);
       assert.equal(parseTask(await project.readTask()).meta.task_type, "implementation", point);
     }
+  });
+
+  it("crash while the run ends a stage that had stopped: interrupted, with the earlier reason, and nothing is written", async (t) => {
+    const usage = async () => Promise.reject(new Error("You hit your usage limit."));
+    for (const [label, hook] of [["HX-001 reviewer.plan 1 of 3", "reviewer: working"], ["HX-001 planner 1 of 3", "planner: start"]]) {
+      for (const point of [`before ${label}: stop agent`, `lost ${label}: stop agent`, `before ${label}: check original`, `lost ${label}: check original`]) {
+        const project = await makePlanProject(t);
+        const before = await project.readTask();
+        const server = createServer({ agent: planStandIns({ verdicts: ["CHANGES_REQUESTED"], on: { [hook]: usage } }), crashes: [point], profiles: PLAN_ONLY_PROFILES });
+        const { detail } = await server.startPlan(project.input);
+        assert.ok(server.events.includes("crash"), point);
+        assert.match(detail, /stopped \(interrupted\)/, point);
+        assert.ok(detail.includes(`T3 Code went down while the run was ending "${label}". Read its conversation in T3 Code, "`), detail);
+        assert.match(detail, /\(thread workflow:.+It had already stopped \(agent-failed\): .+usage limit.+are unchanged.+Command: .+spartan-plan-review/, point);
+        const after = server.events.slice(server.events.indexOf("crash"));
+        assert.deepEqual(after.filter((event) => /^(task write|agent HX)/.test(event)), [], point);
+        assert.deepEqual(server.working(), [], point);
+        assert.equal(await project.readTask(), before, point);
+      }
+    }
+  });
+
+  it("cancellation before any look at the agent names the stage and the thread", async (t) => {
+    const project = await makePlanProject(t);
+    const server = createServer({ agent: planStandIns({ verdicts: ["APPROVED"] }), profiles: PLAN_ONLY_PROFILES });
+    server.cancelsAt = "agent HX-001 reviewer.plan 1 of 3: start";
+    assert.equal((await server.startPlan(project.input)).status, "cancelled");
+    assert.match(server.notifications[0].message, /The run was in "HX-001 reviewer\.plan 1 of 3"\. Read its conversation in T3 Code, "reviewer\.plan .+" \(thread workflow:/);
   });
 
   it("cancellation with each agent at work ends the agent, notifies and leaves task unchanged", async (t) => {

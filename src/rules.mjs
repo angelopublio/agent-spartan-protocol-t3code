@@ -1,7 +1,6 @@
 // What a run does next, and how a closing round ended. Everything here is decided from the text of
-// the task, the text of AGENTS.md, the stored replies and the state that the workflow keeps.
+// the task, the text of AGENTS.md, the stored replies and the review that the run itself recorded.
 
-import { changedParts, PROJECT } from "./checkout.mjs";
 import { checkPhaseRoutes } from "./hosts.mjs";
 import { checkReply, readReply } from "./replies.mjs";
 import { checkRoute } from "./route-check.mjs";
@@ -16,15 +15,17 @@ import {
   isReviewHandoff,
   latestLimit,
   limitOfReview,
+  MID_TASK_CHANGES,
   nextHandoffId,
   outline,
   parseTask,
+  readMidTaskChanges,
   readReviewCycles,
   reviewHeading,
   sectionText,
 } from "./task-file.mjs";
 import { hashOf } from "./task-store.mjs";
-import { closingPrompt, isNone, readOwnStop } from "./task-text.mjs";
+import { closingPrompt, isNone } from "./task-text.mjs";
 
 const ACTIVE_BINDINGS = {
   implementation: ["reviewer.implementation", "implementer"],
@@ -46,20 +47,24 @@ export function readProject(agentsText, phase = "implementation") {
   const checked = checkPhaseRoutes(phase, { reviewer, producer });
   if (!checked.ok) return stop("route", checked.reason);
   const common = { reviewer: checked.reviewer, accountProfile: reviewer.accountProfile, cycles: readReviewCycles(agentsText) };
-  return phase === "plan"
-    ? { phase: "plan", ...common, planner: checked.producer, implementer: routes.implementer, arbiter: arbiter.ok ? arbiter.route : null }
-    : { ...common, implementer: checked.producer };
+  if (phase === "plan") {
+    return { phase: "plan", ...common, planner: checked.producer, implementer: routes.implementer, arbiter: arbiter.ok ? arbiter.route : null };
+  }
+  const changes = readMidTaskChanges(agentsText);
+  if (changes === null) {
+    return stop("route", `\`## Spartan tasks\` must have at most one line \`Mid-task changes allowed\`, with one of these values: ${MID_TASK_CHANGES.map((value) => `\`${value}\``).join(", ")}.`);
+  }
+  return { ...common, implementer: checked.producer, changes };
 }
+
+const describeStatus = ({ status }) => `The task's status is "${status}".${status === "blocked" ? " Its `## Blockers` says what it waits for." : ""}`;
 
 const implementationLimits = (task) => task.limits.filter(({ phase }) => phase === "implementation");
 
 /** Every action that a plan review run can decide to do next. */
 export const PLAN_ACTIONS = ["review", "approve", "correct", "arbitrate", "limit", "block"];
 
-/**
- * The next action of a plan review run, or a stop. Decided solely from the task text, AGENTS.md
- * and the stored plan replies (no kept state file).
- */
+/** The next action of a plan review run, or a stop. Decided from the task text, AGENTS.md and the stored plan replies. */
 export function decidePlan({ text, taskPath, replies, project, confirmedLimit = null, startLimits = null }) {
   const task = parseTask(text);
   const { meta } = task;
@@ -68,9 +73,7 @@ export function decidePlan({ text, taskPath, replies, project, confirmedLimit = 
   const halt = (reasonCode, reason) => stop(reasonCode, reason, { handoff });
 
   if (task.problems.length > 0) return halt("entries", task.problems.join(" "));
-  if (meta.status !== "active") {
-    return halt("task", `The task's status is "${meta.status}".${meta.status === "blocked" ? " Its `## Blockers` says what it waits for." : ""}`);
-  }
+  if (meta.status !== "active") return halt("task", describeStatus(meta));
   if (meta.task_type !== "planning") return halt("task", `The task's type is "${meta.task_type}".`);
   if (meta.phase !== "planning") return halt("task", `The task's phase is "${meta.phase}"; expected "planning".`);
 
@@ -154,27 +157,22 @@ export function decidePlan({ text, taskPath, replies, project, confirmedLimit = 
 }
 
 /** Everything that a run can decide to do next. */
-export const ACTIONS = ["review", "record", "correct", "resume", "finish", "close"];
+export const ACTIONS = ["review", "record", "correct", "close"];
 
 /**
- * The next action of a run, or a stop. An action always has in `begun` the run that began the round
- * before it, when the kept state tells it, because nothing starts and nothing is written before that
- * run's implementer has ended.
+ * The next action of a run, or a stop. An implementer starts only in the run that recorded the
+ * review before it, because nothing tells what an earlier run left at work or half-made.
  *
  * @param {object} request
- * @param {string} request.run The run that decides.
  * @param {string} request.text The task file.
  * @param {string} request.taskPath The task's path below the operations root.
  * @param {{ handoff: string, text: string }[]} request.replies Every stored reply of the task.
  * @param {object} request.project What `readProject` returned.
  * @param {number | "manual" | null} request.confirmedLimit The limit the human confirmed when starting the run.
  * @param {string[] | null} request.startLimits The limit records when the run started; null for its first decision.
- * @param {object | null} request.state What the workflow kept of the task's current round.
- * @param {string} request.stateFile Where it is kept.
- * @param {boolean} request.foreign Whether a file that is not the workflow's is there instead.
- * @param {object} request.code The code repository now, as `readOriginal` returns it.
+ * @param {string | null} request.recorded The handoff whose review this same run recorded last.
  */
-export function decide({ run, text, taskPath, replies, project, confirmedLimit, startLimits, state = null, stateFile = "the state file", foreign = false, code = {} }) {
+export function decide({ text, taskPath, replies, project, confirmedLimit, startLimits, recorded = null }) {
   const task = parseTask(text);
   const { meta } = task;
   const pending = isHandoffId(meta.next_handoff_id);
@@ -182,11 +180,7 @@ export function decide({ run, text, taskPath, replies, project, confirmedLimit, 
   const halt = (reasonCode, reason) => stop(reasonCode, reason, { handoff });
 
   if (task.problems.length > 0) return halt("entries", task.problems.join(" "));
-  // Only a stop that the workflow left by itself can be taken up again.
-  const own = meta.status === "blocked" ? readOwnStop(sectionText(text, "Blockers")) : null;
-  if (meta.status !== "active" && !own) {
-    return halt("task", `The task's status is "${meta.status}".${meta.status === "blocked" ? " Its `## Blockers` says what it waits for." : ""}`);
-  }
+  if (meta.status !== "active") return halt("task", describeStatus(meta));
   if (meta.task_type !== "implementation") return halt("task", `The task's type is "${meta.task_type}".`);
 
   if (startLimits === null) {
@@ -205,24 +199,22 @@ export function decide({ run, text, taskPath, replies, project, confirmedLimit, 
   const reply = stored && checkReply(stored.text, { handoff, route: project.reviewer });
   if (reply && !reply.ok) return halt("state", `The stored reply for ${handoff} is not valid. ${reply.reason}`);
   const counted = countReviews(task);
-  const gap = state === null ? null : findGap(state, state.handoff);
-  const begun = state === null || gap ? null : { run: state.run, since: state.since, project: state.project };
   // The only way out of here with something to do.
   const act = (action, fields = {}) => {
     if (!ACTIONS.includes(action)) throw new Error(`"${action}" is not an action.`);
-    return { handoff, nextHandoff: nextHandoffId(handoff), action, begun, ...fields };
+    return { handoff, nextHandoff: nextHandoffId(handoff), action, ...fields };
   };
 
   // An approval closes the review of the implementation. Only the closing round follows it here.
   const approval = task.entries.find(({ phase, verdict }) => phase === "implementation" && verdict === "APPROVED");
   if (approval) {
-    if (!pending || !isClosing(task, { taskPath, approval })) {
-      return halt("state", `The implementation is already approved in "${approval.heading}", so nothing is left for this workflow.`);
+    const said = `The implementation is already approved in "${approval.heading}"`;
+    if (!pending || !isClosing(task, { taskPath, approval })) return halt("state", `${said}, so nothing is left for this workflow.`);
+    if (recorded !== approval.handoff) {
+      return halt("state", `${said}, and its closing handoff ${handoff} is still pending. Start it by hand in the implementer, or complete the task yourself: nothing is left for this workflow.`);
     }
     const problem = findHandoffProblem(task, { taskPath, host: project.implementer.host, permission: "writable" });
     if (problem) return halt("handoff", problem);
-    const missing = findMissing(state, { action: "close", handoff: approval.handoff, text, code });
-    if (missing) return halt("resume", `The task waits for its closing round. ${missing}`);
     return act("close", { number: approval.number, limit: approval.limit, approved: approval.handoff });
   }
 
@@ -236,37 +228,26 @@ export function decide({ run, text, taskPath, replies, project, confirmedLimit, 
     if (reply && reply.verdict !== entry.verdict) {
       return halt("state", `The stored reply for ${handoff} says ${reply.verdict} and its entry says ${entry.verdict}.`);
     }
-    // The end of the correction was saved, and it did not reach the task.
-    if (!own && isSaved(state, handoff) && state.from === hashOf(text)) return act("finish");
     if (!anotherReviewFits(task, project.cycles, counted)) return halt("limit-reached", noRoom(task, project, counted));
-    const action = own ? "resume" : "correct";
-    const unfinished = (reason) => `The corrections of ${handoff} are not finished. ${reason}`;
-    const missing = findMixedStop(own, handoff) ?? findMissing(state, { action, handoff, text, code: own ? code : null });
-    if (missing) return halt("resume", unfinished(missing));
-    const edited = own ? null : findEdited(state, code);
+    if (recorded !== handoff) {
+      return stop("unfinished", `The corrections of ${handoff} are not finished, and this run did not record that review, so it starts no implementer.`, { handoff, at: "correct" });
+    }
     const { number, limit, verdict, heading } = entry;
-    // The implementer of an earlier run may have left partial edits, also when none shows.
-    return act(action, { number, limit, verdict, heading, partial: state.partial || state.run !== run, edited: edited && unfinished(edited) });
+    return act("correct", { number, limit, verdict, heading });
   }
 
-  if (own) return halt("task", "The task is blocked and has a pending handoff.");
   if (entry) return halt("state", `${handoff} is still pending and already has the entry "${entry.heading}".`);
   if (!isReviewHandoff(task)) return halt("handoff", `The pending handoff ${handoff} is for "${meta.next_role}", not for a review.`);
   const problem = findHandoffProblem(task, { taskPath, host: project.reviewer.host, permission: "read-only" });
   if (problem) return halt("handoff", problem);
 
-  // A state that is not whole cannot tell which run began the round before this review.
-  const unusable = (done) => {
-    if (foreign) return halt("state", foreignState(stateFile));
-    return gap && halt("resume", `The implementation was not ${done} under ${handoff}. ${gap} The state is in ${stateFile}. Move that file away, and a new run goes on from the task and its stored replies.`);
-  };
   const number = counted + 1;
   const limit = limitOfReview(task, project.cycles, number);
   const added = startLimits === null ? [] : task.limits.filter(({ phase, raw, change }) => phase === "implementation" && change && !startLimits.includes(raw));
   if (!reply) {
     if (added.length > 0) return halt("limit-changed", "A limit change was added after this run started, and nobody confirmed it.");
     if (!anotherReviewFits(task, project.cycles, counted)) return halt("limit-reached", noRoom(task, project, counted));
-    return unusable("reviewed") ?? act("review", { number, limit, role: meta.next_role });
+    return act("review", { number, limit, role: meta.next_role });
   }
 
   // The review already happened, so it is recorded under its own limit whatever the latest one is.
@@ -277,7 +258,7 @@ export function decide({ run, text, taskPath, replies, project, confirmedLimit, 
   }
   const { verdict, host, model, effort, vendor } = reply;
   const fits = anotherReviewFits(task, project.cycles, number);
-  const recorded = {
+  return act("record", {
     then: { APPROVED: "close", BLOCKED: "blocked", CHANGES_REQUESTED: fits ? "correct" : "limit" }[verdict],
     number,
     limit,
@@ -285,11 +266,9 @@ export function decide({ run, text, taskPath, replies, project, confirmedLimit, 
     execution: { host, model, effort, vendor },
     heading: reviewHeading({ number, limit, handoff, verdict }),
     freeze: !implementationLimits(task).some(({ from }) => from <= number),
-  };
-  return unusable("recorded as reviewed") ?? act("record", recorded);
+    reply: stored.text,
+  });
 }
-
-export const foreignState = (file) => `${file} was not written by the workflow, which needs that place. Nothing was written. Move that file away.`;
 
 export const limitRecords = (text, phase = "implementation") =>
   parseTask(text).limits.filter((record) => record.phase === phase).map(({ raw }) => raw);
@@ -308,72 +287,8 @@ function isClosing({ meta, envelope }, { taskPath, approval }) {
   );
 }
 
-function findMixedStop(own, handoff) {
-  if (own === null) return null;
-  if (!own.alone) return "`## Blockers` has more than the workflow's own stop.";
-  return own.handoff === handoff ? null : "`## Blockers` has the workflow's own stop of another handoff.";
-}
-
-/** The two ways a stop leaves a correction: with the end of its agent confirmed, or not. */
-export const LEFT = ["stopped", "unconfirmed"];
-/** Every end of a correction: those two, and what its implementer answered, DONE or not. */
-export const ENDS = [...LEFT, "finished", "refused"];
-
-/** Whether the state holds the whole write that ends the correction of this handoff. */
-export const isSaved = (state, handoff) => !findGap(state, handoff) && ENDS.includes(state.kind);
-
-// The write that each action goes on from, and whether the task shows it. A block is also cleared
-// again when an earlier run was about to do it.
-const MOMENTS = { correct: ["recorded, made", "resumed, made"], resume: ["stopped, made", "resumed, pending"], close: ["closing, made"] };
-
-/** What the state says of the last write: a record of a review, with what follows, or a later step. */
-const KINDS = ["recorded", "closing", "ended", "given-up", "resumed", ...ENDS];
-
-const isFilled = (value) => typeof value === "string" && value.trim() !== "";
-const isHash = (value) => typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
-
-// The fields of the state. The first four tell which round it is, even when another one is gone.
-const TELLS = 4;
-const FIELDS = [
-  ["The handoff", ({ handoff }) => typeof handoff === "string" && isHandoffId(handoff)],
-  ["The kind of the round", ({ kind }) => KINDS.includes(kind)],
-  // Without these, the end of the agent of that run could not be confirmed.
-  ["The record of which run began that round", ({ run, since }) => isFilled(run) && Number.isFinite(since) && since > 0],
-  ["One of the two hashes of the task", ({ from, expected }) => isHash(from) && isHash(expected)],
-  ["The state of the code", ({ project }) => PROJECT.every((part) => isFilled(project?.[part]))],
-  ["The note about partial edits", ({ partial }) => typeof partial === "boolean"],
-  ["The text of that write", ({ kind, after, expected }) => !ENDS.includes(kind) || (typeof after === "string" && hashOf(after) === expected)],
-];
-const isObject = (state) => state !== null && typeof state === "object";
-
-/** The first part that the state kept for a round does not have, or null when it is whole. Nothing goes on without this. */
-export function findGap(state, handoff) {
-  if (!isObject(state)) return "The state of the code that the workflow keeps for that round is missing.";
-  const [says] = FIELDS.find(([, isThere]) => !isThere(state)) ?? [];
-  if (says) return `${says} is missing from the state that the workflow keeps for that round, or is not valid.`;
-  return state.handoff === handoff ? null : `The state of the code that the workflow keeps for that round is missing: the kept handoff is ${state.handoff}.`;
-}
-
-/** Whether the state still tells which correction or round it is of, so that a stop can be left in the task. */
-export const tellsRound = (state, handoff) => isObject(state) && state.handoff === handoff && FIELDS.slice(0, TELLS).every(([, isThere]) => isThere(state));
-
-/** What is missing for the workflow to go on by itself from the middle of a round, or null. Without `code`, the project is not compared. */
-export function findMissing(state, { action, handoff, text, code = null }) {
-  const gap = findGap(state, handoff);
-  if (gap) return gap;
-  const write = { [state.from]: "pending", [state.expected]: "made" }[hashOf(text)];
-  if (!write) return "The task changed since the workflow last wrote it.";
-  if (!MOMENTS[action].includes(`${state.kind}, ${write}`)) return "The state that the workflow keeps is not the one of this moment of the round.";
-  return code && findEdited(state, code);
-}
-
-function findEdited(state, code) {
-  const changed = changedParts(state.project, code, PROJECT);
-  return changed.length > 0 ? `The project is not as the workflow left it: ${changed.join(", ")} changed.` : null;
-}
-
-/** Why the limit of a run that starts, or that goes on from another one, is not confirmed, or null. */
-export function findUnconfirmedLimit(task, cycles, confirmedLimit, phase = "implementation") {
+/** Why the limit of a run that starts is not confirmed, or null. */
+function findUnconfirmedLimit(task, cycles, confirmedLimit, phase = "implementation") {
   const latest = latestLimit(task, cycles, phase);
   const known = latest === null ? "cannot be told" : `is ${latest}`;
   const phaseLimits = task.limits.filter((record) => record.phase === phase);
@@ -384,7 +299,7 @@ export function findUnconfirmedLimit(task, cycles, confirmedLimit, phase = "impl
 }
 
 // A reply for another handoff is only history when its review was recorded as it was returned.
-export function findStrayReply(task, replies, handoff, phase = "implementation") {
+function findStrayReply(task, replies, handoff, phase = "implementation") {
   for (const { handoff: other, text, limit = undefined, invalidName = false, name = "" } of replies) {
     if (invalidName) return `The stored plan reply "${name}" does not follow the expected filename format.`;
     if (other === handoff) continue;

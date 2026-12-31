@@ -6,18 +6,16 @@ import { describe, it } from "node:test";
 
 import { decide, readProject } from "../../src/rules.mjs";
 import { parseTask, sectionText } from "../../src/task-file.mjs";
-import { hashOf } from "../../src/task-store.mjs";
 import { recordReview } from "../../src/task-text.mjs";
 import { agentsFile, FREEZE, replyText, TASK_PATH, taskText } from "../support/project.mjs";
 
 const project = readProject(agentsFile());
-const CODE = { head: "main 1", refs: "1", index: "1", tracked: "1", untracked: "1" };
 const TASK = taskText();
 const REPLY = replyText("HX-004", "CHANGES_REQUESTED");
-const ask = (text, { stored = false, state = null, start = null } = {}) =>
-  decide({ run: "run-1", text, taskPath: TASK_PATH, replies: stored ? [{ handoff: "HX-004", text: REPLY }] : [], project, confirmedLimit: null, startLimits: start, state, code: CODE });
+const ask = (text, { stored = false, by = null, start = null } = {}) =>
+  decide({ text, taskPath: TASK_PATH, replies: stored ? [{ handoff: "HX-004", text: REPLY }] : [], project, confirmedLimit: null, startLimits: start, recorded: by });
 const record = (text, reply = REPLY) => {
-  const decision = decide({ text, taskPath: TASK_PATH, replies: [{ handoff: "HX-004", text: reply }], project, confirmedLimit: null, startLimits: null, code: CODE });
+  const decision = decide({ text, taskPath: TASK_PATH, replies: [{ handoff: "HX-004", text: reply }], project, confirmedLimit: null, startLimits: null });
   assert.equal(decision.action, "record", JSON.stringify(decision));
   return recordReview(text, { decision, reply, project, taskPath: TASK_PATH, today: "2026-03-04" });
 };
@@ -192,10 +190,9 @@ describe("each part of the handoff", () => {
 
   it("the closing handoff is read in the same way", () => {
     const text = record(TASK, replyText("HX-004", "APPROVED"));
-    const state = (now) => ({ handoff: "HX-004", kind: "closing", run: "run-1", since: 1, project: CODE, partial: false, from: hashOf("before"), expected: hashOf(now) });
-    assert.equal(ask(text, { state: state(text) }).action, "close");
+    assert.equal(ask(text, { by: "HX-004" }).action, "close");
     const twice = swap(text, "\n- Permission: writable\n", "\n- Permission: writable\n- Permission: read-only\n");
-    assert.equal(ask(twice, { state: state(twice) }).stop?.code, "handoff");
+    assert.equal(ask(twice, { by: "HX-004" }).stop?.code, "handoff");
   });
 });
 
@@ -219,7 +216,7 @@ describe("what a record writes", () => {
       const line = form.replace(/\*(`?)$/, `${change}$1`);
       const text = taskText({ limits: [line] });
       assert.equal(parseTask(text).limits.at(-1).limit, 5, form);
-      const decision = decide({ text, taskPath: TASK_PATH, replies: [{ handoff: "HX-004", text: REPLY }], project, confirmedLimit: 5, startLimits: null, code: CODE });
+      const decision = decide({ text, taskPath: TASK_PATH, replies: [{ handoff: "HX-004", text: REPLY }], project, confirmedLimit: 5, startLimits: null });
       assert.equal(decision.action, "record", `${form}: ${JSON.stringify(decision)}`);
       const after = parseTask(recordReview(text, { decision, reply: REPLY, project, taskPath: TASK_PATH, today: "2026-03-04" }));
       assert.deepEqual(after.problems, [], form);

@@ -4,24 +4,18 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { checkReply } from "../../src/replies.mjs";
-import { decide, ENDS, limitRecords, readProject } from "../../src/rules.mjs";
-import { addNotes, stop, stopMessage } from "../../src/stops.mjs";
-import { isOnlyLaterLimitChange } from "../../src/task-file.mjs";
-import { hashOf } from "../../src/task-store.mjs";
+import { ACTIONS, decide, limitRecords, readProject } from "../../src/rules.mjs";
+import { addNotes, stop, STOP_CODES, stopMessage } from "../../src/stops.mjs";
+import { isOnlyLaterLimitChange, readMidTaskChanges } from "../../src/task-file.mjs";
 import { closingPrompt } from "../../src/task-text.mjs";
 import { setFields } from "../support/agents.mjs";
 import { addDecision, agentsFile, envelope, FREEZE, limitChange, replyText, TASK_PATH, taskText } from "../support/project.mjs";
 
 const project = readProject(agentsFile());
 const entry = (number, handoff, verdict, limit = 3) => `### Implementation review ${number} of ${limit}, ${handoff}: ${verdict}`;
-const CODE = { head: "main 1", refs: "1", index: "1", tracked: "1", untracked: "1" };
-const stateOf = (text, changes = {}) => ({
-  ...{ handoff: "HX-004", kind: "recorded", run: "run-1", since: 1, project: CODE, partial: false, from: hashOf("before"), expected: hashOf(text) },
-  ...(ENDS.includes(changes.kind) ? { after: text } : {}),
-  ...changes,
-});
-const next = (task = {}, { replies = [], confirmed = null, start = null, text = taskText(task), state = stateOf(text), code = CODE, run = "run-1" } = {}) =>
-  decide({ run, text, taskPath: TASK_PATH, replies, project, confirmedLimit: confirmed, startLimits: start, state, code });
+/** What a run does next. `by` is the handoff whose review the same run recorded last. */
+const next = (task = {}, { replies = [], confirmed = null, start = null, text = taskText(task), by = null } = {}) =>
+  decide({ text, taskPath: TASK_PATH, replies, project, confirmedLimit: confirmed, startLimits: start, recorded: by });
 const reply = (handoff, verdict, options) => ({ handoff, text: replyText(handoff, verdict, options) });
 const stops = (decision, code, reason = /./) => {
   assert.equal(decision.stop?.code, code, JSON.stringify(decision));
@@ -51,13 +45,11 @@ test("rows 2 to 5: pending, no entry and a valid reply: record it, with what fol
 
 const recorded = { accepted: "HX-004", next: "none", role: "implementer", entries: [entry(1, "HX-004", "CHANGES_REQUESTED")], limits: [FREEZE] };
 
-test("row 6: recorded, not pending, and another fits: correct, with or without the stored reply", () => {
-  does(next(recorded), { action: "correct", handoff: "HX-004", nextHandoff: "HX-005", number: 1, partial: false });
-  does(next(recorded, { replies: [reply("HX-004", "CHANGES_REQUESTED")] }), { action: "correct" });
+test("row 6: recorded by this run, not pending, and another fits: correct, with or without the stored reply", () => {
+  does(next(recorded, { by: "HX-004" }), { action: "correct", handoff: "HX-004", nextHandoff: "HX-005", number: 1 });
+  does(next(recorded, { by: "HX-004", replies: [reply("HX-004", "CHANGES_REQUESTED")] }), { action: "correct" });
 });
 
-const OWN_STOP = "- Stopped by the workflow in the corrections of HX-004 (request): The agent asked for an approval.";
-const stopped = { ...recorded, status: "blocked", role: "human-operator", blockers: OWN_STOP };
 const approved = {
   accepted: "HX-004",
   next: "HX-005",
@@ -67,35 +59,8 @@ const approved = {
   handoff: envelope("HX-005", { role: "implementer", permission: "writable", host: "Claude Code", prompt: closingPrompt({ taskPath: TASK_PATH, handoff: "HX-005" }) }),
 };
 
-test("row 6: the workflow's own stop is taken up again, and only that one", () => {
-  const kept = (text) => ({ text, state: stateOf(text, { kind: "stopped", partial: true }) });
-  does(next({}, kept(taskText(stopped))), { action: "resume", handoff: "HX-004", number: 1, partial: true });
-  // A block that asks for a decision, whoever wrote it, is never cleared.
-  const decisions = [
-    "- The implementer did not finish the corrections of HX-004:\n  An API is missing.",
-    "- Implementation review 1 of 3 (HX-004) requested changes. No other review fits in the limit, and no arbiter is used for the implementation.",
-    "- The implementation review of HX-004 returned BLOCKED. Its entry in `## Review` says what it needs.",
-    "- The corrections of HX-004 stopped (request), and the end of the implementer's agent could not be confirmed: It is still running.",
-    `- The human wrote: ${OWN_STOP.slice(2)}`,
-  ];
-  for (const blockers of decisions) stops(next({}, kept(taskText({ ...stopped, blockers }))), "task", /"blocked"/);
-  stops(next({}, kept(taskText({ ...stopped, blockers: `${OWN_STOP}\n- Another one.` }))), "resume", /more than the workflow's own stop/);
-  stops(next({}, kept(taskText({ ...stopped, blockers: OWN_STOP.replace("HX-004", "HX-003") }))), "resume", /another handoff/);
-  stops(next({}, kept(taskText({ ...stopped, next: "HX-005" }))), "task", /pending handoff/);
-  stops(next({}, { text: taskText(stopped) }), "resume", /not the one of this moment/);
-});
-
-test("edits of a correction do not hide the run that began it, and the next implementer is told of them", () => {
-  const text = taskText(recorded);
-  const { action, begun, edited, partial } = next({}, { text, code: { ...CODE, tracked: "2" }, run: "run-2" });
-  assert.deepEqual({ action, begun, partial }, { action: "correct", begun: { run: "run-1", since: 1, project: CODE }, partial: true });
-  assert.match(edited, /not finished.+a tracked file changed/);
-  // Another run warns also when no edit shows.
-  does(next({}, { text, run: "run-2" }), { edited: null, partial: true });
-});
-
-test("row 7: the closing round of the approval before it, only as the workflow left it", () => {
-  does(next(approved, { state: stateOf(taskText(approved), { kind: "closing" }) }), { action: "close", handoff: "HX-005", nextHandoff: "HX-006", approved: "HX-004", number: 1, limit: 3 });
+test("row 7: the closing round of the approval that this run recorded, only as the workflow left it", () => {
+  does(next(approved, { by: "HX-004" }), { action: "close", handoff: "HX-005", nextHandoff: "HX-006", approved: "HX-004", number: 1, limit: 3 });
   const text = taskText(approved);
   const others = [
     text.replace("Act as implementer. Close the task", "Act as implementer. Improve the task"),
@@ -103,62 +68,27 @@ test("row 7: the closing round of the approval before it, only as the workflow l
     taskText({ ...approved, next: "HX-006", handoff: approved.handoff.replaceAll("HX-005", "HX-006") }),
     taskText({ ...approved, next: "none", role: "human-operator", handoff: "No handoff is pending." }),
   ];
-  // The hash agrees with each of them, so only the text decides.
-  for (const other of others) assert.ok(["state", "handoff"].includes(next({}, { text: other }).stop?.code), other.slice(-700));
+  // This run recorded the approval, so only the text decides.
+  for (const other of others) assert.ok(["state", "handoff"].includes(next({}, { text: other, by: "HX-004" }).stop?.code), other.slice(-700));
 });
 
-test("rows 6 and 7 need the state that the workflow kept: each missing condition is named", () => {
-  for (const [task, kind] of [[recorded, "recorded"], [stopped, "stopped"], [approved, "closing"]]) {
-    const text = taskText(task);
-    const state = stateOf(text, { kind });
-    assert.ok(["correct", "resume", "close"].includes(next({}, { text, state }).action));
-    const cases = [
-      [{ state: null }, /state of the code.+is missing/],
-      [{ state: "text" }, /state of the code.+is missing/],
-      [{ state: { ...state, project: undefined } }, /state of the code.+is missing/],
-      ...Object.keys(CODE).map((part) => [{ state: { ...state, project: { ...CODE, [part]: undefined } }, code: { ...CODE, [part]: undefined } }, /state of the code.+is missing/]),
-      [{ state: { ...state, handoff: "HX-002" } }, /state of the code.+is missing/],
-      [{ state: { ...state, from: undefined } }, /two hashes of the task.+is missing/],
-      [{ state: { ...state, expected: null } }, /two hashes of the task.+is missing/],
-      [{ state: { ...state, run: undefined } }, /which run began that round is missing/],
-      [{ state: { ...state, since: null } }, /which run began that round is missing/],
-      [{ state: { ...state, partial: undefined } }, /partial edits.+is missing/],
-      [{ state: { ...state, kind: undefined } }, /kind of the round is missing/],
-      [{ state: { ...state, kind: "issued" } }, /kind of the round is missing/],
-      [{ state: { ...state, kind: "ended" } }, /not the one of this moment/],
-      [{ state: { ...state, expected: hashOf(`${text} `), after: `${text} ` } }, /task changed/],
-      ...(kind === "stopped" ? [[{ state: { ...state, after: `${text} ` } }, /text of that write is missing/]] : []),
-      // The task is still the one before that write.
-      ...(kind === "stopped" ? [] : [[{ state: { ...state, from: hashOf(text), expected: hashOf("after") } }, /not the one of this moment/]]),
-    ];
-    const parts = { head: "HEAD", refs: "a Git ref", index: "the index", tracked: "a tracked file", untracked: "an untracked file" };
-    for (const [part, name] of Object.entries(parts)) {
-      const request = { code: { ...CODE, [part]: "2" } };
-      const reason = new RegExp(`not as the workflow left it: ${name} changed`);
-      // In the middle of a correction, a new run goes on with it.
-      if (task === recorded) assert.match(next({}, { text, state, ...request }).edited, reason);
-      else cases.push([request, reason]);
-    }
-    for (const [request, reason] of cases) stops(next({}, { text, state, ...request }), "resume", reason);
+test("rows 6 and 7 are only for the run that recorded the review: any other one starts no implementer", () => {
+  for (const by of [null, "HX-003", "HX-005"]) {
+    const correction = next(recorded, { by });
+    stops(correction, "unfinished", /corrections of HX-004 are not finished.+starts no implementer/);
+    assert.equal(correction.stop.at, "correct");
+    stops(next(approved, { by }), "state", /already approved.+closing handoff HX-005 is still pending\. Start it by hand/);
   }
 });
 
-test("a write that did not reach the task is made first, after the limit is confirmed", () => {
-  const pending = (task, kind) => ({ text: taskText(task), state: stateOf(taskText(task), { kind, from: hashOf(taskText(task)), expected: hashOf("after"), after: "after" }) });
-  for (const kind of ENDS) {
-    does(next({}, pending(recorded, kind)), { action: "finish", handoff: "HX-004" });
-    stops(next({}, { ...pending(recorded, kind), confirmed: 5 }), "confirmation");
-    does(next({}, { ...pending(recorded, kind), code: { ...CODE, tracked: "2" } }), { action: "finish" });
-    const full = { ...recorded, entries: [entry(1, "HX-004", "CHANGES_REQUESTED", 1)], limits: [FREEZE.replaceAll("3", "1")] };
-    does(next({}, pending(full, kind)), { action: "finish" });
-  }
-  // The write that clears the workflow's own block needs everything that clearing it needs.
-  does(next({}, pending(stopped, "resumed")), { action: "resume", handoff: "HX-004" });
-  stops(next({}, { ...pending(stopped, "resumed"), code: { ...CODE, tracked: "2" } }), "resume", /a tracked file changed/);
-  stops(next({}, pending(stopped, "stopped")), "resume", /not the one of this moment/);
-  // The task before the record of its review has a pending handoff, whose stored reply is what counts.
-  does(next({}, pending({}, "recorded")), { action: "review" });
-  does(next({}, { ...pending({}, "recorded"), replies: [reply("HX-004", "CHANGES_REQUESTED")] }), { action: "record" });
+test("a blocked task stops, whoever blocked it, and also the run that recorded its review", () => {
+  const blockers = ["- The implementer did not finish the corrections of HX-004:\n  An API is missing.", "- The human waits for a release."];
+  for (const one of blockers) for (const by of [null, "HX-004"]) stops(next({ ...recorded, status: "blocked", role: "human-operator", blockers: one }, { by }), "task", /"blocked"/);
+});
+
+test("no other action exists, and each one has its row", () => {
+  const actions = [next(), next({}, { replies: [reply("HX-004", "APPROVED")] }), next(recorded, { by: "HX-004" }), next(approved, { by: "HX-004" })].map(({ action }) => action);
+  assert.deepEqual(actions, ACTIONS);
 });
 
 test("any other combination stops", () => {
@@ -207,6 +137,17 @@ test("the pending handoff must agree with the frontmatter, the task and the tabl
 test("only Codex reviews and only Claude Code implements", () => {
   assert.equal(readProject(agentsFile({ reviewer: "Claude Code | example | claude-opus-5 | high" })).stop.code, "route");
   assert.equal(readProject("# Nothing").stop.code, "route");
+});
+
+test("`Mid-task changes allowed` has three values, no line is `none`, and anything else stops with them", () => {
+  for (const [changes, value] of [[[], "none"], ["none", "none"], ["hosts", "hosts"], ["hosts and account profile", "hosts and account profile"]]) {
+    assert.equal(readProject(agentsFile({ changes })).changes, value);
+  }
+  for (const changes of ["", "yes", "account profile", "Hosts", "hosts, account profile", "hosts # for now", ["hosts", "none"], ["hosts", "hosts"]]) {
+    stops(readProject(agentsFile({ changes })), "route", /at most one line `Mid-task changes allowed`, with one of these values: `none`, `hosts`, `hosts and account profile`\./);
+  }
+  // It is read only in its own section.
+  assert.equal(readMidTaskChanges(`${agentsFile()}\n## Another section\n\nMid-task changes allowed: hosts\n`), "none");
 });
 
 // --- Replies ---
@@ -366,4 +307,17 @@ test("what was done after a stop is said too, and does not push the next step ou
   const message = stopMessage("0002", stopped);
   assert.match(message, /y… z+… Next step: [A-Z].+\.$/);
   assert.ok(message.length < 2000);
+});
+
+test("no message is longer than what T3 Code shows, wherever the run stopped, and the command is whole", () => {
+  const command = `t3 workflow start spartan-implementation-review --key "again-$(date +%s)" --input '{"repository":"/${"folder/".repeat(14)}code","task":"0002"}'`;
+  const profile = { alias: "example", source: "machine-implicit" };
+  for (const code of STOP_CODES) {
+    for (const at of [null, "record", "review", "correct", "close", "blocked", "limit"]) {
+      const { stop: stopped } = addNotes(stop(code, "y".repeat(5000), { handoff: "HX-004", at }), "z".repeat(5000));
+      const message = stopMessage("0002", { ...stopped, command, profile });
+      assert.ok(message.length < 2000, `${code} at ${at}: ${message.length}`);
+      if (message.includes(" Command: ")) assert.ok(message.endsWith(command), `${code} at ${at}`);
+    }
+  }
 });

@@ -2,28 +2,18 @@
 // handoff envelopes, visible signals, reply vendor checks, and v2 account profile records.
 
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
 import { describe, it } from "node:test";
 
-import {
-  boundImplementerFromRecord,
-  parseAccountProfiles,
-  parseProfileRecord,
-  resolveProfile,
-  verifyProfileRecord,
-} from "../../src/account-profiles.mjs";
+import { parseAccountProfiles, parseProfileRecord, resolveProfile, verifyProfileRecord } from "../../src/account-profiles.mjs";
 import { ACTIVE_PAIRS, checkActiveRoutes, formatInvocation, hostDescriptor, HOSTS, resolveVendor } from "../../src/hosts.mjs";
 import { closingBrief, correctionBrief, reviewerBrief, shortModel, threadTitle } from "../../src/prompts.mjs";
 import { checkReply } from "../../src/replies.mjs";
 import { checkRoute } from "../../src/route-check.mjs";
 import { decide, readProject } from "../../src/rules.mjs";
 import { findHandoffProblem, parseTask } from "../../src/task-file.mjs";
-import { hashOf } from "../../src/task-store.mjs";
 import { attribution, blockCorrection, envelope, issueReview, recordReview } from "../../src/task-text.mjs";
-import { classifySettleError, confirmEnd, look } from "../../src/work.mjs";
+import { look } from "../../src/work.mjs";
 import { agentsFile, replyText, TASK_PATH, taskText } from "../support/project.mjs";
-
-const CODE = { head: "main 1", refs: "1", index: "1", tracked: "1", untracked: "1" };
 
 describe("host descriptors, pair matrix and vendor independence", () => {
   it("defines descriptors only for the three enabled hosts", () => {
@@ -33,9 +23,6 @@ describe("host descriptors, pair matrix and vendor independence", () => {
     assert.equal(hostDescriptor("Codex").effortOption, "reasoningEffort");
     assert.equal(hostDescriptor("Claude Code").effortOption, "effort");
     assert.equal(hostDescriptor("Antigravity").effortOption, "thought_level");
-    assert.equal(hostDescriptor("Codex").settleOnStop, false);
-    assert.equal(hostDescriptor("Claude Code").settleOnStop, false);
-    assert.equal(hostDescriptor("Antigravity").settleOnStop, true);
     assert.equal(ACTIVE_PAIRS.length, 2);
   });
 
@@ -195,7 +182,7 @@ describe("titles, envelopes, briefs and reply vendor validation", () => {
 
     // Approved review writes Antigravity closing envelope and closingBrief emits Antigravity work-left envelope + attribution.
     const reply = replyText("HX-004", "APPROVED");
-    const decision = decide({ text: taskText(), taskPath: TASK_PATH, replies: [{ handoff: "HX-004", text: reply }], project: agyProject, confirmedLimit: null, startLimits: null, code: CODE });
+    const decision = decide({ text: taskText(), taskPath: TASK_PATH, replies: [{ handoff: "HX-004", text: reply }], project: agyProject, confirmedLimit: null, startLimits: null });
     const after = recordReview(taskText(), { decision, reply, project: agyProject, taskPath: TASK_PATH, today: "2026-12-29" });
     assert.match(after, /^- Host: Antigravity \(the repository binds implementer to Antigravity\)$/m);
     assert.match(after, /^- Invocation: Name the spartan skill and use the prompt below\.$/m);
@@ -208,8 +195,7 @@ describe("titles, envelopes, briefs and reply vendor validation", () => {
       project: agyProject,
       confirmedLimit: null,
       startLimits: null,
-      state: { handoff: "HX-004", kind: "closing", run: "run-1", since: 1, project: CODE, partial: false, from: hashOf("before"), expected: hashOf(after) },
-      code: CODE,
+      recorded: "HX-004",
     });
     assert.equal(closeDecision.action, "close");
     const brief = closingBrief({ decision: closeDecision, project: agyProject, text: after, taskNumber: "0002", taskFile: "/ops/task.md", taskPath: TASK_PATH, repository: "/repo" });
@@ -222,11 +208,11 @@ describe("titles, envelopes, briefs and reply vendor validation", () => {
     assert.match(claudeBrief, /^- Invocation: `\/spartan`, passing the prompt block below as the argument$/m);
 
     // Correction brief keeps no skill command, and issueReview / blockCorrection attribute Antigravity with resolved vendor.
-    const corrBrief = correctionBrief({ decision: { handoff: "HX-004", number: 1, limit: 3, heading: "### Implementation review 1 of 3, HX-004: CHANGES_REQUESTED", partial: false }, taskNumber: "0002", taskFile: "/ops/task.md", repository: "/repo" });
+    const corrBrief = correctionBrief({ decision: { handoff: "HX-004", number: 1, limit: 3, heading: "### Implementation review 1 of 3, HX-004: CHANGES_REQUESTED" }, taskNumber: "0002", taskFile: "/ops/task.md", repository: "/repo" });
     assert.doesNotMatch(corrBrief, /Use the spartan skill|(?:^|\s)[/$]spartan\b/);
 
     const chgReply = replyText("HX-004", "CHANGES_REQUESTED");
-    const chgDecision = decide({ text: taskText(), taskPath: TASK_PATH, replies: [{ handoff: "HX-004", text: chgReply }], project: agyProject, confirmedLimit: null, startLimits: null, code: CODE });
+    const chgDecision = decide({ text: taskText(), taskPath: TASK_PATH, replies: [{ handoff: "HX-004", text: chgReply }], project: agyProject, confirmedLimit: null, startLimits: null });
     const recorded = recordReview(taskText(), { decision: chgDecision, reply: chgReply, project: agyProject, taskPath: TASK_PATH, today: "2026-12-29" });
     const issued = issueReview(recorded, { decision: { handoff: "HX-004", nextHandoff: "HX-005" }, summary: { work: "- Fixed.", evidence: "- Passed." }, project: agyProject, taskPath: TASK_PATH, today: "2026-12-29" });
     assert.match(issued, /Antigravity through T3 Code, gemini-4-neon, high effort, vendor Google/);
@@ -248,14 +234,12 @@ describe("titles, envelopes, briefs and reply vendor validation", () => {
     assert.match(checked.reason, /vendor "Anthropic".+expected "OpenAI"/);
 
     const decision = decide({
-      run: "run-1",
       text: taskText(),
       taskPath: TASK_PATH,
       replies: [{ handoff: "HX-004", text: wrongVendor }],
       project: agyProject,
       confirmedLimit: null,
       startLimits: null,
-      code: CODE,
     });
     assert.equal(decision.stop?.code, "state");
     assert.match(decision.stop.reason, /vendor "Anthropic"/);
@@ -295,7 +279,6 @@ describe("visible signals in work.look for Antigravity", () => {
           },
           messages: [],
         }),
-        agentProcesses: async () => [],
       },
     );
 
@@ -336,10 +319,9 @@ describe("version 2 account profile records and role-swap protection", () => {
     },
   };
 
-  it("parses and verifies valid v2 records and extracts bound implementer", () => {
+  it("parses and verifies valid v2 records", () => {
     const parsedV2 = parseProfileRecord(JSON.stringify(V2_AGY));
     assert.equal(parsedV2.status, "valid");
-    assert.deepEqual(boundImplementerFromRecord(parsedV2.record), { host: "Antigravity", instanceId: "agy-1" });
     assert.deepEqual(
       verifyProfileRecord(parsedV2.record, {
         taskPath: TASK_PATH,
@@ -347,7 +329,7 @@ describe("version 2 account profile records and role-swap protection", () => {
         source: "machine",
         bindings: V2_AGY.phases.implementation,
       }),
-      { ok: true },
+      { ok: true, same: true },
     );
   });
 
@@ -430,265 +412,22 @@ describe("version 2 account profile records and role-swap protection", () => {
     assert.equal(resolveProfile({ tableProfile: "cobalt", registryResult: unusedDup, routes }).ok, true);
   });
 
-  it("verifies both providerInstanceId and model before confirmEnd adopts a reply", async () => {
-    const runReply = async ({ instance, model, actualInstance = "agy-1", actualModel = "gemini-4-neon" }) =>
-      confirmEnd(
-        {
-          setup: { command: "t3" },
-          since: 1,
-          agent: "Antigravity",
-          instance,
-          model,
-          children: [{ id: "run-2", key: "run-1/HX-004 implementer 1 of 3" }],
-          seen: { key: "run-1/HX-004 implementer 1 of 3", child: "run-2", threadId: "t-1", processes: [] },
-          folder: "/repo",
-        },
-        {
-          serverId: () => "server-1",
-          showRun: async () => ({
-            run: { status: "completed", result: { outcome: "done", reply: "Refusal text." } },
-            steps: [{ kind: "agent", name: "HX-004 implementer 1 of 3", attempts: 1, threadId: "t-1" }],
-          }),
-          showThread: async () => ({ thread: { providerInstanceId: actualInstance, model: actualModel }, messages: [] }),
-          findSurvivor: async () => null,
-        },
-      );
-
-    assert.equal((await runReply({ instance: "agy-1", model: "gemini-4-neon" })).reply, "Refusal text.");
-    assert.equal((await runReply({ instance: "agy-1", model: "gemini-4-neon", actualModel: "claude-opus-5-6" })).reply, null);
-    assert.equal((await runReply({ instance: "agy-1", model: "gemini-4-neon", actualInstance: "other-agy" })).reply, null);
-    assert.equal((await runReply({ instance: "agy-1", model: null })).reply, null);
-  });
-
-  it("settles only a host with settleOnStop on the same live server after its turn ends, and never trusts settle alone", async () => {
-    const firstHash = `workflow:${createHash("sha256").update("run-2/HX-004 implementer 1 of 3/0").digest("hex")}`;
-    const base = {
-      setup: { command: "t3" },
-      since: 1,
-      agent: "Antigravity",
-      children: [{ id: "run-2", key: "run-1/HX-004 implementer 1 of 3" }],
-      seen: { key: "run-1/HX-004 implementer 1 of 3", child: "run-2", threadId: "workflow:t1", processes: [] },
-      folder: "/repo",
-      settleServer: "server-1",
-    };
-
-    // 1. Settled and exited immediately, vs settled but process still alive (settle alone is never proof).
-    {
-      const calls = [];
-      let alive = true;
-      const res = await confirmEnd(base, {
-        serverId: () => "server-1",
-        showRun: async () => ({ run: { status: "cancelled" }, steps: [{ kind: "agent", name: "HX-004 implementer 1 of 3", attempts: 1, threadId: "workflow:t1" }] }),
-        showThread: async () => ({ thread: { status: "interrupted", activeRunId: null }, messages: [] }),
-        settleThread: async (cmd, tid) => (calls.push([cmd, tid]), (alive = false), { threadId: tid, settled: true }),
-        findSurvivor: async () => (alive ? "A process of the agent's thread is still running." : null),
-      });
-      assert.equal(res.ended, true);
-      assert.deepEqual(calls, [["t3", "workflow:t1"]]);
-      assert.deepEqual(res.settled, ["workflow:t1"]);
-
-      const stillAlive = await confirmEnd(base, {
-        serverId: () => "server-1",
-        showRun: async () => ({ run: { status: "cancelled" }, steps: [{ kind: "agent", name: "HX-004 implementer 1 of 3", attempts: 1, threadId: "workflow:t1" }] }),
-        showThread: async () => ({ thread: { status: "interrupted", activeRunId: null }, messages: [] }),
-        settleThread: async (cmd, tid) => ({ threadId: tid, settled: true }),
-        findSurvivor: async () => "A process of the agent's thread is still running.",
-      });
-      assert.equal(stillAlive.ended, undefined);
-      assert.match(stillAlive.reason, /still running/);
-      assert.deepEqual(stillAlive.settled, ["workflow:t1"]);
+  it("compares a record with a new run as `Mid-task changes allowed` says", () => {
+    const { record } = parseProfileRecord(JSON.stringify(V2_AGY));
+    const RECORDED = V2_AGY.phases.implementation;
+    const check = (changes, { alias = "cobalt", taskPath = TASK_PATH, ...bindings } = {}) =>
+      verifyProfileRecord(record, { taskPath, alias, source: "table", changes, bindings: { ...RECORDED, ...bindings } });
+    const newHost = { implementer: { host: "Claude Code", instanceId: "claude-1" } };
+    assert.deepEqual(check("none"), { ok: true, same: true });
+    assert.deepEqual(check("hosts"), { ok: true, same: true });
+    assert.match(check("none", newHost).reason, /bound to Antigravity for "implementer", not Claude Code/);
+    assert.deepEqual(check("hosts", newHost), { ok: true, same: false });
+    // `hosts` allows another host, and nothing else.
+    for (const changes of ["none", "hosts"]) {
+      assert.match(check(changes, { alias: "amber" }).reason, /bound to account profile "cobalt", not "amber"/);
+      assert.match(check(changes, { taskPath: "spartan/tasks/0009-other.md" }).reason, /belongs to/);
+      assert.match(check(changes, { implementer: { host: "Antigravity", instanceId: "agy-2" } }).reason, /mappings.+changed.+"implementer" \/ Antigravity/);
     }
-
-    // 2. Never settles before run or turn ends; retries transient "still running" refusal, but not permanent refusal or failure.
-    {
-      const calls = [];
-      const runningRun = await confirmEnd(base, {
-        serverId: () => "server-1",
-        showRun: async () => ({ run: { status: "running" }, steps: [{ kind: "agent", name: "HX-004 implementer 1 of 3", attempts: 1, threadId: "workflow:t1" }] }),
-        showThread: async () => ({ thread: { status: "running" }, messages: [] }),
-        settleThread: async (cmd, tid) => (calls.push(tid), { threadId: tid, settled: true }),
-        findSurvivor: async () => "A process of the agent's thread is still running.",
-      });
-      assert.equal(runningRun.ended, undefined);
-      assert.deepEqual(calls, []);
-
-      const runningTurn = await confirmEnd(base, {
-        serverId: () => "server-1",
-        showRun: async () => ({ run: { status: "cancelled" }, steps: [{ kind: "agent", name: "HX-004 implementer 1 of 3", attempts: 1, threadId: "workflow:t1" }] }),
-        showThread: async () => ({ thread: { status: "running", activeRunId: "r-1" }, messages: [] }),
-        settleThread: async (cmd, tid) => (calls.push(tid), { threadId: tid, settled: true }),
-        findSurvivor: async () => "A process of the agent's thread is still running.",
-      });
-      assert.equal(runningTurn.ended, undefined);
-      assert.deepEqual(calls, []);
-      assert.deepEqual(runningTurn.settled, []);
-
-      // Positive evidence required: unreadable, missing, unknown status, or non-null activeRunId never triggers settle.
-      for (const showThread of [
-        async () => {
-          throw new Error("unreadable");
-        },
-        async () => ({ thread: {} }),
-        async () => ({ thread: { status: "mystery", activeRunId: null } }),
-        async () => ({ thread: { status: "interrupted", activeRunId: "active-1" } }),
-      ]) {
-        const res = await confirmEnd(base, {
-          serverId: () => "server-1",
-          showRun: async () => ({ run: { status: "cancelled" }, steps: [{ kind: "agent", name: "HX-004 implementer 1 of 3", attempts: 1, threadId: "workflow:t1" }] }),
-          showThread,
-          settleThread: async (cmd, tid) => (calls.push(tid), { threadId: tid, settled: true }),
-          findSurvivor: async () => "A process of the agent's thread is still running.",
-        });
-        assert.equal(res.ended, undefined);
-        assert.deepEqual(calls, []);
-      }
-
-      const endingRace = await confirmEnd(base, {
-        serverId: () => "server-1",
-        showRun: async () => ({ run: { status: "cancelled" }, steps: [{ kind: "agent", name: "HX-004 implementer 1 of 3", attempts: 1, threadId: "workflow:t1" }] }),
-        showThread: async () => ({ thread: { status: "interrupted", activeRunId: null }, messages: [] }),
-        settleThread: async (cmd, tid) => {
-          calls.push(tid);
-          throw new Error(`Thread ${tid} is still running. Stop it before settling.`);
-        },
-        findSurvivor: async () => "A process of the agent's thread is still running.",
-      });
-      assert.deepEqual(endingRace.settled, [], "turn-ending refusal leaves thread eligible to retry");
-
-      for (const [settleThread, expectedUnconfirmed] of [
-        [async () => { throw new Error("Thread workflow:t1 is waiting on an approval or question."); }, false],
-        [async () => { throw new Error("Thread workflow:t1 is still running background agents or commands, and settling would end them. Wait for them to finish, or press Stop, then settle."); }, true],
-        [async () => { throw new Error("The delegate still has a running background command."); }, true],
-        [async () => { throw new Error("Thread workflow:t1 cannot settle because an unclassified worker is active."); }, true],
-        [async () => ({ threadId: "workflow:t1", settled: false }), false],
-        [async () => { throw new Error("t3 exited with code 1"); }, false],
-      ]) {
-        const res = await confirmEnd(base, {
-          serverId: () => "server-1",
-          showRun: async () => ({ run: { status: "cancelled" }, steps: [{ kind: "agent", name: "HX-004 implementer 1 of 3", attempts: 1, threadId: "workflow:t1" }] }),
-          showThread: async () => ({ thread: { status: "interrupted", activeRunId: null }, messages: [] }),
-          settleThread,
-          findSurvivor: async () => "A process of the agent's thread is still running.",
-        });
-        assert.equal(res.ended, undefined);
-        assert.deepEqual(res.settled, ["workflow:t1"], "permanent refusal or command failure is not retried");
-        assert.equal(Boolean(res.unconfirmedReason), expectedUnconfirmed);
-        if (expectedUnconfirmed) {
-          // Even if findSurvivor later sees no process, background-work or unclassified refusal stays unconfirmed.
-          const afterExit = await confirmEnd(
-            { ...base, settled: res.settled, unconfirmedReason: res.unconfirmedReason },
-            {
-              serverId: () => "server-1",
-              showRun: async () => ({ run: { status: "cancelled" }, steps: [{ kind: "agent", name: "HX-004 implementer 1 of 3", attempts: 1, threadId: "workflow:t1" }] }),
-              showThread: async () => ({ thread: { status: "interrupted", activeRunId: null }, messages: [] }),
-              settleThread: async () => { throw new Error("must not retry"); },
-              findSurvivor: async () => null,
-            },
-          );
-          assert.equal(afterExit.ended, undefined);
-          assert.match(afterExit.reason, /refused to settle/);
-        }
-      }
-    }
-
-    // 3. Thread changed by a retry (attempts === 2): settles both threads and confirms both via findSurvivor.
-    {
-      const calls = [];
-      const alive = new Set(["workflow:t2", firstHash]);
-      const res = await confirmEnd(
-        { ...base, seen: { ...base.seen, threadId: "workflow:t2" } },
-        {
-          serverId: () => "server-1",
-          showRun: async () => ({ run: { status: "cancelled" }, steps: [{ kind: "agent", name: "HX-004 implementer 1 of 3", attempts: 2, threadId: "workflow:t2" }] }),
-          showThread: async () => ({ thread: { status: "interrupted", activeRunId: null }, messages: [] }),
-          settleThread: async (_cmd, tid) => (calls.push(tid), alive.delete(tid), { threadId: tid, settled: true }),
-          findSurvivor: async ({ threadId }) => (alive.has(threadId) ? "still running" : null),
-        },
-      );
-      assert.equal(res.ended, true);
-      assert.deepEqual(calls, ["workflow:t2", firstHash]);
-    }
-
-    // 4. Never settles for Claude Code, Codex, or after a crash (mismatched/null settleServer).
-    for (const override of [
-      { agent: "Claude Code" },
-      { agent: "Codex" },
-      { settleServer: null },
-      { settleServer: "server-old" },
-    ]) {
-      const calls = [];
-      const res = await confirmEnd(
-        { ...base, ...override },
-        {
-          serverId: () => "server-1",
-          showRun: async () => ({ run: { status: "cancelled" }, steps: [{ kind: "agent", name: "HX-004 implementer 1 of 3", attempts: 1, threadId: "workflow:t1" }] }),
-          showThread: async () => ({ thread: { status: "interrupted", activeRunId: null }, messages: [] }),
-          settleThread: async (_cmd, tid) => (calls.push(tid), { threadId: tid, settled: true }),
-          findSurvivor: async () => "still running",
-        },
-      );
-      assert.equal(res.ended, undefined);
-      assert.deepEqual(calls, [], JSON.stringify(override));
-    }
-
-    // 5. Stage scoping (settleKey + processesByKey) and remaining deadline budget passed to commands.
-    {
-      const calls = [];
-      const timeouts = [];
-      let clock = 1000;
-      const res = await confirmEnd(
-        {
-          ...base,
-          children: [
-            { id: "run-old", key: "run-1/HX-004 implementer 1 of 3" },
-            { id: "run-cur", key: "run-1/HX-005 implementer 2 of 3" },
-          ],
-          seen: { key: "run-1/HX-005 implementer 2 of 3", child: "run-cur", threadId: "workflow:cur", processes: [{ pid: 2, start: 1 }] },
-          processesByKey: {
-            "run-1/HX-004 implementer 1 of 3": [{ pid: 1, start: 1 }],
-            "run-1/HX-005 implementer 2 of 3": [{ pid: 2, start: 1 }],
-          },
-          settleKey: "run-1/HX-005 implementer 2 of 3",
-          deadline: 5000,
-        },
-        {
-          serverId: () => "server-1",
-          now: () => clock,
-          showRun: async (_cmd, id, opts) => {
-            timeouts.push(["showRun", id, opts?.timeout]);
-            return {
-              run: { status: id === "run-old" ? "completed" : "cancelled" },
-              steps: [{ kind: "agent", name: id === "run-old" ? "HX-004 implementer 1 of 3" : "HX-005 implementer 2 of 3", attempts: 1, threadId: id === "run-old" ? "workflow:old" : "workflow:cur" }],
-            };
-          },
-          showThread: async (_cmd, tid, opts) => {
-            timeouts.push(["showThread", tid, opts?.timeout]);
-            return { thread: { status: "interrupted", activeRunId: null }, messages: [] };
-          },
-          settleThread: async (_cmd, tid, opts) => {
-            timeouts.push(["settleThread", tid, opts?.timeout]);
-            calls.push(tid);
-            clock = 5000;
-            return { threadId: tid, settled: true };
-          },
-          findSurvivor: async ({ threadId, recorded }) => {
-            if (threadId === "workflow:old") assert.deepEqual(recorded, [{ pid: 1, start: 1 }]);
-            if (threadId === "workflow:cur") assert.deepEqual(recorded, [{ pid: 2, start: 1 }]);
-            return "still running";
-          },
-        },
-      );
-      assert.equal(res.ended, undefined);
-      assert.deepEqual(calls, ["workflow:cur"], "earlier stage survivor does not hide current stage or get settled");
-      assert.ok(timeouts.every(([, , t]) => t === 4000));
-    }
-  });
-
-  it("classifySettleError reads stderr first, falls back to message, and ignores --json in error text", () => {
-    assert.equal(classifySettleError({ message: "Command failed: t3 thread settle id --json\ndetached worker active", stderr: "detached worker active\n" }), "unconfirmed");
-    assert.equal(classifySettleError({ message: "Command failed: t3 thread settle id --json", stderr: "" }), "unconfirmed");
-    assert.equal(classifySettleError(new SyntaxError("Unexpected token")), "ordinary");
-    assert.equal(classifySettleError({ message: "t3 exited with code 1", stderr: "" }), "ordinary");
-    assert.equal(classifySettleError({ message: "t3 exited with code 1", stderr: "detached worker active\n" }), "unconfirmed");
+    assert.match(check("hosts", { ...newHost, "reviewer.implementation": { host: "Codex", instanceId: "codex-2" } }).reason, /"reviewer\.implementation" \/ Codex/);
   });
 });

@@ -87,7 +87,7 @@ async function readHead(repository) {
 }
 
 /** What an implementer round may not move: HEAD and every ref but T3 Code's own. */
-export async function readRefState(repository) {
+async function readRefState(repository) {
   const [head, refs] = await Promise.all([readHead(repository), readRefs(repository)]);
   return { head, refs };
 }

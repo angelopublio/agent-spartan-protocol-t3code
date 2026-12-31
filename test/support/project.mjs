@@ -31,6 +31,7 @@ export const agentsFile = ({
   profile = "example",
   implementer = `Claude Code | ${profile} | claude-opus-5 | high`,
   reviewer = `Codex | ${profile} | model-astra | medium`,
+  changes = [],
 } = {}) => `# Example
 
 ## Agent hosts
@@ -44,7 +45,7 @@ export const agentsFile = ({
 
 Storage: external
 Review cycles: ${cycles}
-`;
+${[changes].flat().map((value) => `Mid-task changes allowed: ${value}\n`).join("")}`;
 
 export function envelope(handoff, { role = "reviewer", permission = "read-only", host = "Codex", taskPath = TASK_PATH, prompt = null } = {}) {
   const text = `Open \`${taskPath}\` (handoff ${handoff}).
@@ -200,9 +201,7 @@ export async function makeProject(t, { task = {}, worktree = false, agents = nul
   const opsRoot = path.join(folder, "ops");
   const taskFile = path.join(opsRoot, TASK_PATH);
   const repliesFolder = path.join(opsRoot, ".spartan-t3code/0002");
-  const stateFile = path.join(opsRoot, ".spartan-t3code/0002-state.json");
   const profileFile = path.join(opsRoot, ".spartan-t3code/0002-account-profile.json");
-  const runProfileFile = path.join(opsRoot, ".spartan-t3code/0002-run.json");
   await mkdir(path.dirname(taskFile), { recursive: true });
   await writeFile(taskFile, taskText(task));
   const shared = await realpath(path.join(folder, "code/.git"));
@@ -218,13 +217,8 @@ export async function makeProject(t, { task = {}, worktree = false, agents = nul
     opsRoot,
     taskFile,
     repliesFolder,
-    stateFile,
     profileFile,
-    runProfileFile,
-    readState: async () => JSON.parse(await readFile(stateFile, "utf8")),
-    changeState: async (change) => writeFile(stateFile, JSON.stringify(change(JSON.parse(await readFile(stateFile, "utf8"))))),
     readProfileRecord: async () => JSON.parse(await readFile(profileFile, "utf8")),
-    readRunProfile: async () => JSON.parse(await readFile(runProfileFile, "utf8")),
     copy,
     input: { repository, task: "0002" },
     replyFile,

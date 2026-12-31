@@ -31,4 +31,7 @@ test("a file is replaced whole, only when it is the one that was read", async (t
   await symlink(file, link);
   assert.equal(await replaceFile(link, "fourth", "second"), true);
   assert.equal(await readFile(file, "utf8"), "fourth", "a link stays a link");
+  assert.equal(await replaceFile(link, "fifth"), true);
+  assert.equal(await readFile(link, "utf8"), "fifth");
+  assert.equal(await readFile(file, "utf8"), "fourth", "a write that compares nothing replaces the link, and not what it leads to");
 });

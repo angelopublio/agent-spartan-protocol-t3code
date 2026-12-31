@@ -1,16 +1,14 @@
-// Reads the machine's account profile registry, resolves the required provider instances, and
-// stores the task's immutable profile binding and the run's verified profile details.
+// Reads the machine's account profile registry, resolves the required provider instances, and keeps
+// the task's record of the account profile and the provider instances that its last run started with.
 
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 
 import { createWhole } from "./replies.mjs";
-import { replaceFile } from "./task-store.mjs";
 
 export const IMPLEMENTATION_BINDINGS = ["reviewer.implementation", "implementer"];
 export const IMPLICIT_DEFAULT = "personal";
 const RECORD_VERSION = 2;
-const READABLE_RUN_SOURCES = ["table", "machine", "machine-implicit"];
 
 const isPlainObject = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
 const isExactName = (value) => typeof value === "string" && value.trim() !== "" && value.trim() === value;
@@ -221,7 +219,7 @@ export function parseProfileRecord(text) {
   return { status: "invalid", reason: "The task's account profile record is missing required fields or is not valid." };
 }
 
-/** Reads the task's immutable account profile record (`.spartan-t3code/NNNN-account-profile.json`). */
+/** Reads the task's account profile record (`.spartan-t3code/NNNN-account-profile.json`). */
 export async function readProfileRecord(file) {
   let text;
   try {
@@ -232,45 +230,35 @@ export async function readProfileRecord(file) {
   return parseProfileRecord(text);
 }
 
-/** Verifies an existing version 2 record against the current task, alias and role bindings. */
-export function verifyProfileRecord(record, { taskPath, alias, source, bindings }) {
+/**
+ * Compares a record with the task, the account profile and the bindings that a new run starts with.
+ * With `changes: "hosts"`, a role may have another host. `same` tells whether nothing differs.
+ */
+export function verifyProfileRecord(record, { taskPath, alias, source, bindings, changes = "none" }) {
   if (record.taskPath !== taskPath) {
     return { ok: false, reason: `The task's account profile record belongs to "${record.taskPath}", not "${taskPath}".` };
   }
   if (record.alias !== alias) {
     return { ok: false, reason: `This task is bound to account profile "${record.alias}", not "${alias}" (from ${describeSource(source)}).` };
   }
-  if (record.version === RECORD_VERSION) {
-    const saved = record.phases.implementation;
-    for (const binding of IMPLEMENTATION_BINDINGS) {
-      const expected = saved[binding];
-      const actual = bindings[binding];
-      if (expected.host !== actual?.host) {
-        return { ok: false, reason: `This task is bound to ${expected.host} for "${binding}", not ${actual?.host}.` };
-      }
-      if (expected.instanceId !== actual?.instanceId) {
-        return {
-          ok: false,
-          reason: `The required provider mappings for account profile "${record.alias}" changed since this task started ("${binding}" / ${expected.host}).`,
-        };
-      }
+  let same = true;
+  for (const binding of IMPLEMENTATION_BINDINGS) {
+    const expected = record.phases.implementation[binding];
+    const actual = bindings[binding];
+    if (expected.host !== actual?.host) {
+      if (changes !== "hosts") return { ok: false, reason: `This task is bound to ${expected.host} for "${binding}", not ${actual?.host}.` };
+      same = false;
+    } else if (expected.instanceId !== actual?.instanceId) {
+      return {
+        ok: false,
+        reason: `The required provider mappings for account profile "${record.alias}" changed since this task started ("${binding}" / ${expected.host}).`,
+      };
     }
-    return { ok: true };
   }
-  return { ok: false, reason: "The task's account profile record is missing required fields or is not valid." };
+  return { ok: true, same };
 }
 
-/** Extracts the bound implementer host and instanceId from a valid record. */
-export function boundImplementerFromRecord(record) {
-  if (record?.version === RECORD_VERSION) {
-    const { host, instanceId } = record.phases.implementation.implementer;
-    return { host, instanceId };
-  }
-  return { host: null, instanceId: null };
-}
-
-/** Creates the task's immutable version 2 account profile record whole, keeping drafts inside `.spartan-t3code/`. */
-export function createProfileRecord(file, { taskPath, alias, bindings }) {
+function recordText({ taskPath, alias, bindings }) {
   const payload = {
     version: RECORD_VERSION,
     taskPath,
@@ -288,21 +276,12 @@ export function createProfileRecord(file, { taskPath, alias, bindings }) {
       },
     },
   };
-  return createWhole(path.dirname(file), path.basename(file), `${JSON.stringify(payload)}\n`, { draftDir: path.dirname(file) });
+  return `${JSON.stringify(payload)}\n`;
 }
 
-/** Reads durable run profile details for `runId` alone. Returns null for any other run or error. */
-export async function readRunProfile(file, runId) {
-  if (!isExactName(runId)) return null;
-  try {
-    const parsed = JSON.parse(await readFile(file, "utf8"));
-    return isPlainObject(parsed) && parsed.runId === runId && isExactName(parsed.alias) && READABLE_RUN_SOURCES.includes(parsed.source)
-      ? { alias: parsed.alias, source: parsed.source }
-      : null;
-  } catch {
-    return null;
-  }
-}
+/** Creates the record whole, and keeps its draft beside it. Returns false when another one is there. */
+export const createProfileRecord = (file, binding) =>
+  createWhole(path.dirname(file), path.basename(file), recordText(binding), { draftDir: path.dirname(file) });
 
-/** Saves durable run profile details (`.spartan-t3code/NNNN-run.json`), separate from round state. */
-export const saveRunProfile = (file, { runId, alias, source }) => replaceFile(file, `${JSON.stringify({ runId, alias, source })}\n`);
+/** Writes the record whole over whatever is there, with what a run that may differ from it started with. */
+export const replaceProfileRecord = (file, binding, host) => host.replaceFile(file, recordText(binding));

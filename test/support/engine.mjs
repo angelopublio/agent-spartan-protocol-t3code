@@ -6,38 +6,9 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 
 import { parseAccountProfiles, readAccountProfiles } from "../../src/account-profiles.mjs";
-import { agentProcesses, findSurvivor } from "../../src/processes.mjs";
 import { replaceFile } from "../../src/task-store.mjs";
-import { AGENT_WORKFLOW, defineWorkflows, PLAN_WORKFLOW, REVIEW_WORKFLOW } from "../../src/workflow.mjs";
+import { defineWorkflows, PLAN_WORKFLOW, REVIEW_WORKFLOW } from "../../src/workflow.mjs";
 import { DEFAULT_PROFILES, testCopiesRoot } from "./project.mjs";
-
-/**
- * From one point on, such as `before task write 2`, no write of the workflow works any more, until
- * `restore`. It is a run that ends without another word in its files. With `fails: false`, the write
- * right before the point does not tell.
- */
-export function loseDisk(server, point, { fails = true } = {}) {
-  const { host } = server;
-  const write = host.replaceFile;
-  const writes = { task: 0, state: 0 };
-  const disk = { lost: false, restore: () => (host.replaceFile = write) };
-  const gone = () => {
-    disk.lost = true;
-    throw new Error("The disk is gone.");
-  };
-  host.replaceFile = async (file, ...rest) => {
-    const kind = file.endsWith(".md") ? "task" : "state";
-    const name = `${kind} write ${(writes[kind] += 1)}`;
-    if (disk.lost || point === `before ${name}`) gone();
-    const written = await write(file, ...rest);
-    if (point === `after ${name}`) {
-      if (fails) gone();
-      disk.lost = true;
-    }
-    return written;
-  };
-  return disk;
-}
 
 class Crash extends Error {}
 class Cancelled extends Error {}
@@ -123,7 +94,6 @@ function checkJson(value, at = "the result") {
 
 const AGENT_OPTIONS = ["brief", "project", "runtimeMode", "model", "title", "timeout"];
 const UNITS = { second: 1000, minute: 60_000, hour: 3_600_000 };
-const SERVER_PID = 100;
 let launched = 0; // no two runs have the same id, not even on different servers
 const turn = () => new Promise((resolve) => setImmediate(resolve));
 
@@ -131,10 +101,8 @@ const turn = () => new Promise((resolve) => setImmediate(resolve));
  * @param {object} options
  * @param {(options: object, api: object) => Promise<object>} options.agent The stand-in for every agent.
  * @param {string[]} [options.crashes] The points at which the server goes down, once each and in order.
- * @param {number | null} [options.survives] For how many checks an agent's process outlives a crash; null for ever.
- * @param {number | null} [options.lingers] The same after the agent's turn, with the server up: T3 Code keeps an idle agent for a while.
  */
-export function createServer({ agent, crashes = [], survives = 0, lingers = 8, reviewCopiesFolder = null, profiles = DEFAULT_PROFILES, profilesFile = null }) {
+export function createServer({ agent, crashes = [], reviewCopiesFolder = null, profiles = DEFAULT_PROFILES, profilesFile = null }) {
   const server = {
     boot: 1,
     clock: Date.now(),
@@ -146,25 +114,20 @@ export function createServer({ agent, crashes = [], survives = 0, lingers = 8, r
     points: [], // every point a crash can be asked for, in the order it was reached
     events: [], // what happened, for the assertions
     notifications: [],
-    settledThreads: [],
-    onSettle: null,
     beforeReturn: null, // what happens while the server is down
     cancelsAt: null, // the point at which the human cancels the run
-    onReplay: null, // what happens when a step gives its kept result again, by its name
   };
   const definitions = new Map();
   const pending = [...crashes];
   const parked = new Set();
   const locks = new Map();
   let busy = 0; // agent runs that are doing something
-  let processes = []; // { pid, ppid, pgid, start, command, threadId, checks }
 
   function crash() {
     server.boot += 1;
     pass("2 seconds");
     server.events.push("crash");
     load(); // The new process has nothing in memory of what the workflow knew.
-    for (const process of processes) process.checks = survives ?? Infinity;
     for (const place of [...parked]) place.end(new Crash());
   }
 
@@ -250,10 +213,7 @@ export function createServer({ agent, crashes = [], survives = 0, lingers = 8, r
           assert.deepEqual(Object.keys(options), ["returns"]);
           claim(context, name);
           const { run } = context;
-          if (run.journal.has(name)) {
-            server.onReplay?.(name);
-            return structuredClone(run.journal.get(name));
-          }
+          if (run.journal.has(name)) return structuredClone(run.journal.get(name));
           at(`before ${name}`);
           const step = stepOf(run, name, "step");
           step.attempts += 1;
@@ -329,7 +289,8 @@ export function createServer({ agent, crashes = [], survives = 0, lingers = 8, r
       inStep("runs", async () =>
         [...server.runs.values()]
           .filter((run) => run.workflow === workflow.name && run.key.startsWith(keyPrefix))
-          .map(({ id, key, status }) => ({ id, key, status })),
+          .map(({ id, key, status }) => ({ id, key, status }))
+          .reverse(), // the newest first, as in T3 Code 0.1.18
       ),
     cancel: (id, reason) =>
       inStep("cancel", async ({ run: caller }) => {
@@ -362,7 +323,6 @@ export function createServer({ agent, crashes = [], survives = 0, lingers = 8, r
   function makeTry({ run }, step, options, number) {
     step.attempts += 1;
     const threadId = `workflow:${createHash("sha256").update(`${run.id}/${step.name}/${number}`).digest("hex")}`;
-    const pid = 1000 + server.threads.size * 10;
     const thread = {
       threadId,
       title: options.title,
@@ -375,20 +335,12 @@ export function createServer({ agent, crashes = [], survives = 0, lingers = 8, r
     const messages = [];
     server.threads.set(threadId, { thread, messages, options, step: step.name });
     step.threadId = threadId;
-    const command =
-      options.runtimeMode === "auto-accept-edits"
-        ? "/opt/codex app-server"
-        : options.title?.includes("(antigravity ")
-          ? "/opt/agy acp"
-          : "/opt/claude";
-    const process = { pid, ppid: SERVER_PID, pgid: pid, start: server.clock, command, threadId, checks: Infinity };
-    processes.push(process);
-    return { process, thread, messages };
+    return { thread, messages };
   }
 
   async function startAgent(context, step, options) {
     const { run } = context;
-    let { process, thread, messages } = makeTry(context, step, options, 0);
+    let { thread, messages } = makeTry(context, step, options, 0);
     server.events.push(`agent ${step.name}`);
     try {
       return await agent(options, {
@@ -399,8 +351,7 @@ export function createServer({ agent, crashes = [], survives = 0, lingers = 8, r
         /** The turn died, and T3 Code tries again on another thread. */
         tryAgain: () => {
           thread.status = "idle";
-          process.checks = lingers ?? Infinity;
-          ({ process, thread, messages } = makeTry(context, step, options, 1));
+          ({ thread, messages } = makeTry(context, step, options, 1));
           return thread;
         },
         at: async (point) => {
@@ -414,7 +365,6 @@ export function createServer({ agent, crashes = [], survives = 0, lingers = 8, r
       if (error instanceof Crash || error instanceof Cancelled) throw error;
       return { outcome: "failed", reason: error.message };
     } finally {
-      if (context.boot === server.boot) process.checks = lingers ?? Infinity;
       thread.status = "idle";
       server.events.push(`agent ended ${step.name}`);
     }
@@ -486,18 +436,6 @@ export function createServer({ agent, crashes = [], survives = 0, lingers = 8, r
     }
   }
 
-  const fakeSystem = {
-    supported: true,
-    list: async () => {
-      processes = processes.filter(({ checks }) => checks > 0);
-      const listed = processes.map((process) => ({ ...process }));
-      for (const process of processes) process.checks -= 1;
-      return listed;
-    },
-    withThread: async (threadId) => processes.filter((process) => process.threadId === threadId).map(({ pid }) => pid),
-    foldersOf: async () => new Map(),
-  };
-
   const host = {
     serverId: () => `server-${server.boot}`,
     now: () => server.clock,
@@ -520,39 +458,21 @@ export function createServer({ agent, crashes = [], survives = 0, lingers = 8, r
         : typeof profiles === "string"
           ? parseAccountProfiles(profiles)
           : parseAccountProfiles(JSON.stringify(profiles)),
-    showRun: async (command, id, options) => {
+    showRun: async (command, id) => {
       const { status, detail, result, steps } = server.runs.get(id);
       return structuredClone({ run: { runId: id, status, detail, result }, steps: [...steps.values()] });
     },
-    showThread: async (command, id, options) => {
+    showThread: async (command, id) => {
       const { thread, messages } = server.threads.get(id);
       return structuredClone({ thread, messages, error: null });
-    },
-    settleThread: async (command, id, options) => {
-      server.settledThreads.push(id);
-      server.events.push(`settle ${id}`);
-      const record = server.threads.get(id);
-      if (server.onSettle) return server.onSettle(id, { server, record, timeout: options?.timeout, processes: processes.filter((p) => p.threadId === id) });
-      if (record?.thread?.status === "running" || record?.thread?.activeRunId) {
-        throw new Error(`Thread ${id} is still running. Stop it before settling.`);
-      }
-      for (const process of processes) {
-        if (process.threadId === id && process.checks !== Infinity) process.checks = Math.min(process.checks, 1);
-      }
-      return { threadId: id, settled: true };
-    },
-    agentProcesses: (request) => agentProcesses({ ...request, serverPid: SERVER_PID }, fakeSystem),
-    findSurvivor: (request) => {
-      server.events.push("confirm the end");
-      return findSurvivor(request, fakeSystem);
     },
     notify: async (title, message) => {
       server.notifications.push({ title, message });
     },
-    // The writes of the workflow, numbered for each file. A crash can come right before and right
-    // after each one.
+    // The writes of the workflow, of the task and of the account profile record, numbered for each file.
+    // A crash can come right before and right after each one.
     replaceFile: async (file, ...rest) => {
-      const kind = file.endsWith(".md") ? "task" : "state";
+      const kind = file.endsWith(".md") ? "task" : "record";
       const name = `${kind} write ${(writes[kind] += 1)}`;
       at(`before ${name}`);
       const written = await replaceFile(file, ...rest);
@@ -561,7 +481,7 @@ export function createServer({ agent, crashes = [], survives = 0, lingers = 8, r
       return written;
     },
   };
-  const writes = { task: 0, state: 0 };
+  const writes = { task: 0, record: 0 };
 
   server.host = host;
   const load = () => defineWorkflows({ T3, Effect, Schema }, host);
@@ -592,19 +512,6 @@ export function createServer({ agent, crashes = [], survives = 0, lingers = 8, r
   };
   /** Asks for one more crash, for a server that already worked without any. */
   server.crashAt = (point) => pending.push(point);
-  /** Adds the ended run of an agent that gave no answer, as T3 Code keeps it. */
-  server.addAgentRun = (key) => {
-    const id = `run-${(launched += 1)}`;
-    const step = { name: key.split("/").at(-1), kind: "agent", status: "cancelled", attempts: 1, detail: null, threadId: "workflow:0" };
-    server.runs.set(id, { id, workflow: AGENT_WORKFLOW, key, status: "cancelled", detail: null, result: null, steps: new Map([[step.name, step]]), ended: true });
-  };
   server.working = () => [...server.runs.values()].filter((run) => !run.ended);
-  /** Whether a process of an implementer is there, and the human who ends every process. */
-  server.hasImplementer = () => processes.some(({ checks, command }) => checks > 0 && !command.includes("codex"));
-  server.endProcesses = () => {
-    processes = [];
-    survives = 0;
-    lingers = 0;
-  };
   return server;
 }

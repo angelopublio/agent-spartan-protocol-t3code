@@ -6,8 +6,9 @@ import test from "node:test";
 
 import { STOP_CODES, stopMessage } from "../src/stops.mjs";
 
-test("every message names the task, the handoff, the reason and the next step, and the README lists its code", async () => {
-  const readme = await readFile(new URL("../README.md", import.meta.url), "utf8");
+const readme = await readFile(new URL("../README.md", import.meta.url), "utf8");
+
+test("every message names the task, the handoff, the reason and the next step, and the README lists its code", () => {
   for (const code of STOP_CODES) {
     const message = stopMessage("0002", { code, reason: "x".repeat(5000), handoff: "HX-004" });
     assert.ok(message.startsWith(`Task 0002, HX-004: stopped (${code}). x`), code);
@@ -15,19 +16,16 @@ test("every message names the task, the handoff, the reason and the next step, a
     assert.ok(message.length < 2000, "T3 Code would cut the next step");
     assert.ok(readme.includes(`| \`${code}\` |`), `the README lists ${code}`);
   }
+  const table = readme.slice(readme.indexOf("### When a run stops"), readme.indexOf("### When T3 Code goes down"));
+  const listed = [...table.matchAll(/^\| `([a-z-]+)` \|/gm)].map(([, code]) => code);
+  assert.deepEqual(listed.toSorted(), STOP_CODES.toSorted(), "the README lists no other code");
 });
 
-test("a stop that may leave a round half-way gives both ways on, and the README explains them", async () => {
-  const readme = await readFile(new URL("../README.md", import.meta.url), "utf8");
-  const says = (code) => stopMessage("0002", { code, reason: "It stopped.", handoff: "HX-004" });
-  const byHand = /finish the round by hand, clear the block and issue the handoff of the next review.+See "When a run stops" in the README\./;
-  for (const code of ["request", "refs-changed", "second-try", "task-changed", "resume", "agent-failed", "interrupted", "mode", "unexpected"]) {
-    assert.match(says(code), /Start a new run if a review is pending, or if neither the task nor the code changed since the workflow last wrote the task\. If not, /, code);
-    assert.match(says(code), byHand, code);
-  }
-  for (const code of ["blocked", "unfinished", "task", "limit-reached"]) {
-    assert.match(says(code), byHand, code);
-    assert.doesNotMatch(says(code), /Start a new run if/, code);
-  }
-  assert.match(readme, /### When a run stops[\s\S]+1\. \*\*Start a new run\*\*[\s\S]+2\. \*\*Finish the round by hand\*\*/);
+test("the way on depends on the stage, and the README explains the one that has no new run at once", () => {
+  const says = (at) => stopMessage("0002", { code: "agent-failed", reason: "It stopped.", handoff: "HX-004", at, command: "t3 workflow run" });
+  assert.match(says("review"), /old conversation has ended before starting a new run.+records a reply that is already stored, or reviews again\. Command: t3 workflow run$/);
+  assert.match(says("correct"), /handoff of the next review.+only then start a new run, which reviews\. See "When a run stops" in the README\. Command: t3 workflow run$/);
+  assert.match(says("close"), /Start its closing handoff by hand.+No new run is needed\. See "When a run stops" in the README\.$/);
+  assert.match(readme, /^### When a run stops$/m);
+  assert.match(readme, /finish the round by hand/i);
 });

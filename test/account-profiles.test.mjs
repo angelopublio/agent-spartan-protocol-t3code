@@ -1,5 +1,5 @@
-// Account profile selection, duplicate-key rejection, entry-only continuity, restart checks,
-// wrong-provider reply rejection and cancellation visibility.
+// Account profile selection, duplicate-key rejection, entry-only continuity, the record of the task
+// and cancellation visibility.
 
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
@@ -10,20 +10,12 @@ import path from "node:path";
 import { describe, it } from "node:test";
 
 import { createProfileRecord, parseAccountProfiles, readAccountProfiles } from "../src/account-profiles.mjs";
-import { sectionText } from "../src/task-file.mjs";
-import { standIns, summaryText } from "./support/agents.mjs";
-import { createServer, loseDisk } from "./support/engine.mjs";
+import { standIns } from "./support/agents.mjs";
+import { createServer } from "./support/engine.mjs";
 import { agentsFile, envelope, FREEZE, headingsOf, makeProject, TASK_PATH } from "./support/project.mjs";
 
 const REVIEW = "HX-004 reviewer.implementation 1 of 3";
-const CORRECT = "HX-004 implementer 1 of 3";
 const agentsIn = (events) => events.filter((event) => event.startsWith("agent HX")).map((event) => event.slice(6));
-const snapshot = async (project) => ({
-  task: await project.readTask(),
-  state: await readFile(project.stateFile, "utf8").catch(() => null),
-  profile: await readFile(project.profileFile, "utf8").catch(() => null),
-  replies: await project.replies(),
-});
 
 const CUSTOM_SINGLE = {
   default: "cobalt",
@@ -306,7 +298,6 @@ describe("rejections at entry without fallback", { concurrency: 4 }, () => {
 
     for (const c of cases) {
       const project = await makeProject(t, { agents: c.agents });
-      await c.before?.(project);
       const server = createServer({ agent: standIns({ verdicts: ["APPROVED"] }), profiles: c.profiles ?? CUSTOM_MULTI });
       const run = await server.start(project.input);
       assert.equal(run.status, "stopped", c.name);
@@ -320,7 +311,7 @@ describe("rejections at entry without fallback", { concurrency: 4 }, () => {
   });
 });
 
-describe("continuity, restart resumption and byte-for-byte holds", { concurrency: 4 }, () => {
+describe("the record of the task", { concurrency: 4 }, () => {
   it("pins alias and required instances before first reply, rejects alias/ID changes even with identical IDs, and resumes when restored", async (t) => {
     const project = await makeProject(t, { agents: agentsFile({ profile: "cobalt" }) });
     let registry = structuredClone(CUSTOM_MULTI);
@@ -355,7 +346,7 @@ describe("continuity, restart resumption and byte-for-byte holds", { concurrency
     assert.equal(done.status, "completed", done.detail);
   });
 
-  it("stops on corrupt record, wrong taskPath, or missing record alongside workflow evidence", async (t) => {
+  it("stops on corrupt record, wrong taskPath, or missing record alongside stored replies", async (t) => {
     {
       const project = await makeProject(t);
       await mkdir(path.dirname(project.profileFile), { recursive: true });
@@ -381,7 +372,7 @@ describe("continuity, restart resumption and byte-for-byte holds", { concurrency
       await mkdir(project.repliesFolder, { recursive: true });
       await writeFile(path.join(project.repliesFolder, filename), "reply");
       const run = await createServer({ agent: standIns({ verdicts: ["APPROVED"] }) }).start(project.input);
-      assert.match(run.detail, /stopped \(account-profile-changed\).+missing, while workflow state or replies already exist/);
+      assert.match(run.detail, /stopped \(account-profile-changed\).+missing, while replies are already stored/);
       assert.equal(await readFile(project.profileFile, "utf8").catch(() => null), null);
     }
   });
@@ -421,240 +412,13 @@ describe("continuity, restart resumption and byte-for-byte holds", { concurrency
     assert.equal(await createProfileRecord(target, record), true, "identical replay succeeds");
     assert.equal(await createProfileRecord(target, { ...record, alias: "amber" }), false, "never replaces existing different record");
   });
-
-  it("same-ID crash replay with cached decisions holds on profile failure, preserves finished & recorded states byte-for-byte, and shows source-only change on resumption", async (t) => {
-    // 1. Crash at before task write 2 with saved `finished` state (same run AND new run).
-    for (const sameRun of [true, false]) {
-      const project = await makeProject(t, { agents: agentsFile({ profile: "cobalt" }) });
-      let broken = false;
-      const server = createServer({
-        agent: standIns({ verdicts: ["CHANGES_REQUESTED", "APPROVED"] }),
-        crashes: sameRun ? ["before task write 2"] : [],
-      });
-      server.host.accountProfiles = async () =>
-        broken ? parseAccountProfiles('{"defaults":"cobalt","profiles":{}}') : parseAccountProfiles(JSON.stringify(CUSTOM_MULTI));
-
-      let saved = null;
-      const breakRegistry = async () => {
-        broken = true;
-        saved = await snapshot(project);
-        assert.equal(JSON.parse(saved.state).kind, "finished");
-      };
-
-      if (sameRun) {
-        server.beforeReturn = breakRegistry;
-        const run = await server.start(project.input);
-        assert.equal(run.status, "stopped");
-        assert.match(run.detail, /stopped \(account-profile\).+Account profile: cobalt \(source: table\)\..+half-way, and nothing was written/);
-        assert.deepEqual(await snapshot(project), saved, "same-run crash preserved finished state & task byte-for-byte");
-      } else {
-        const disk = loseDisk(server, "before task write 2");
-        await server.start(project.input);
-        assert.ok(disk.lost);
-        disk.restore();
-        await breakRegistry();
-        const run = await server.start(project.input);
-        assert.equal(run.status, "stopped");
-        assert.match(run.detail, /stopped \(account-profile\).+half-way, and nothing was written/);
-        assert.doesNotMatch(run.detail, /Account profile: /, "new run failed before verifying selection");
-        assert.deepEqual(await snapshot(project), saved, "new-run preserved finished state & task byte-for-byte");
-      }
-
-      // Restore registry -> completes without repeating the saved correction!
-      broken = false;
-      const from = server.events.length;
-      const done = await server.start(project.input);
-      assert.equal(done.status, "completed", done.detail);
-      assert.ok(!agentsIn(server.events.slice(from)).includes(CORRECT), "saved correction was not repeated");
-    }
-
-    // 2. Crash at `lost decide 1` after binding initialized -> rejected resumption still reports prior selection.
-    {
-      const project = await makeProject(t, { agents: agentsFile({ profile: "cobalt" }) });
-      let broken = false;
-      const server = createServer({ agent: standIns({ verdicts: ["APPROVED"] }), crashes: ["lost decide 1"] });
-      server.host.accountProfiles = async () =>
-        broken ? parseAccountProfiles('{"profiles":{"cobalt":{"Codex":"c1","Codex":"c2"}}}') : parseAccountProfiles(JSON.stringify(CUSTOM_MULTI));
-      server.beforeReturn = async () => {
-        broken = true;
-      };
-      const run = await server.start(project.input);
-      assert.equal(run.status, "stopped");
-      assert.match(run.detail, /stopped \(account-profile\).+duplicate keys.+Account profile: cobalt \(source: table\)\./);
-      assert.deepEqual(agentsIn(server.events), []);
-    }
-
-    // 3. Same-ID crash replay at `before task write 1` with source-only change (implicit -> explicit machine default) succeeds and shows new source!
-    {
-      const project = await makeProject(t, { agents: agentsFile({ profile: "" }) });
-      let registry = { profiles: { personal: CUSTOM_MULTI.profiles.cobalt } };
-      const server = createServer({ agent: standIns({ verdicts: ["APPROVED"] }), crashes: ["before task write 1"] });
-      server.host.accountProfiles = async () => parseAccountProfiles(JSON.stringify(registry));
-      server.beforeReturn = async () => {
-        registry = { default: "personal", profiles: registry.profiles };
-      };
-      const run = await server.start(project.input);
-      assert.equal(run.status, "completed", run.detail);
-      assert.equal(run.title, "sp-0002 last-items [personal, machine]");
-      assert.deepEqual(run.result.accountProfile, { alias: "personal", source: "machine" });
-    }
-
-    // 4. Earlier `recorded` state protected byte-for-byte on a new run with broken profile.
-    {
-      const project = await makeProject(t, { agents: agentsFile({ profile: "cobalt" }) });
-      let broken = false;
-      const server = createServer({ agent: standIns({ verdicts: ["CHANGES_REQUESTED", "APPROVED"] }) });
-      server.host.accountProfiles = async () =>
-        broken ? parseAccountProfiles("{bad") : parseAccountProfiles(JSON.stringify(CUSTOM_MULTI));
-      const disk = loseDisk(server, "after task write 1", { fails: false });
-      await server.start(project.input);
-      disk.restore();
-      const saved = await snapshot(project);
-      assert.equal(JSON.parse(saved.state).kind, "recorded");
-
-      broken = true;
-      const held = await server.start(project.input);
-      assert.match(held.detail, /stopped \(account-profile\).+half-way, and nothing was written/);
-      assert.deepEqual(await snapshot(project), saved, "earlier recorded state preserved byte-for-byte");
-    }
-
-    // 5. Cancellation during recovery after crash at `before task write 2` with broken profile preserves finished state byte-for-byte.
-    {
-      const project = await makeProject(t, { agents: agentsFile({ profile: "cobalt" }) });
-      let broken = false;
-      let saved = null;
-      const server = createServer({ agent: standIns({ verdicts: ["CHANGES_REQUESTED", "APPROVED"] }) });
-      server.host.accountProfiles = async () =>
-        broken ? parseAccountProfiles("{bad") : parseAccountProfiles(JSON.stringify(CUSTOM_MULTI));
-
-      server.beforeReturn = async () => {
-        broken = true;
-        saved = await snapshot(project);
-        assert.equal(JSON.parse(saved.state).kind, "finished");
-        server.cancelAll("Not now.");
-      };
-      server.crashAt("before task write 2");
-
-      const run = await server.start(project.input);
-      assert.equal(run.status, "cancelled");
-      assert.ok(saved);
-      assert.deepEqual(await snapshot(project), saved, "cancellation during crash recovery did not advance task or overwrite state");
-      assert.match(server.notifications[0].message, /stopped \(account-profile\).+half-way, and nothing was written/);
-      assert.match(server.notifications[0].message, /Account profile: cobalt \(source: table\)\./);
-    }
-  });
-});
-
-describe("wrong-provider reply adoption protection", { concurrency: 4 }, () => {
-  const BLOCKED_REPLY = summaryText("HX-004", {
-    result: "BLOCKED",
-    work: "- UNTRUSTED-WORK-MARKER",
-    evidence: "- UNTRUSTED-EVIDENCE-MARKER",
-    blocker: "UNTRUSTED-BLOCKER-MARKER",
-  });
-  const UNTRUSTED = /UNTRUSTED-(WORK|EVIDENCE|BLOCKER)-MARKER/;
-
-  const runCase = async (t, { wrongProvider, hook, failShowThread = false }) => {
-    const project = await makeProject(t, { agents: agentsFile({ profile: "cobalt" }) });
-    const server = createServer({
-      agent: standIns({
-        verdicts: ["CHANGES_REQUESTED"],
-        on: {
-          "corrector: start": async ({ thread }) => {
-            if (wrongProvider) thread.providerInstanceId = "wrong-claude-instance";
-          },
-          "corrector: corrected": hook,
-        },
-      }),
-      profiles: CUSTOM_MULTI,
-    });
-    if (failShowThread) {
-      const orig = server.host.showThread;
-      server.host.showThread = async (...args) => {
-        if (server.runs.get([...server.runs.keys()].at(-1))?.key.includes("implementer")) throw new Error("thread lookup failed");
-        return orig(...args);
-      };
-    }
-    const run = await server.start(project.input);
-    return { project, server, run, task: await project.readTask(), state: await readFile(project.stateFile, "utf8") };
-  };
-
-  it("discards a valid BLOCKED summary from a wrong provider on ordinary stop, pending request and cancellation (including before thread observation)", async (t) => {
-    const scenarios = [
-      {
-        name: "ordinary stop (mode mismatch)",
-        hook: async () => ({ outcome: "done", value: BLOCKED_REPLY }),
-        status: "stopped",
-        code: "mode",
-      },
-      {
-        name: "pending request masking provider mismatch",
-        hook: async ({ thread }) => {
-          thread.pendingRequestCount = 1;
-          return { outcome: "done", value: BLOCKED_REPLY };
-        },
-        status: "stopped",
-        code: "request",
-      },
-      {
-        name: "cancellation before look observes thread",
-        hook: async ({ server }) => {
-          server.cancelAll("Not now.");
-          return { outcome: "done", value: BLOCKED_REPLY };
-        },
-        status: "cancelled",
-        code: "cancelled",
-        noLook: true,
-      },
-    ];
-
-    for (const s of scenarios) {
-      const { run, server, task, state } = await runCase(t, { wrongProvider: true, hook: s.hook });
-      assert.equal(run.status, s.status, s.name);
-      if (s.noLook) {
-        assert.equal(server.events.some((e) => e.startsWith(`step ${CORRECT}: look`)), false, "cancelled before look observed thread");
-      }
-      assert.doesNotMatch(task, UNTRUSTED, `${s.name}: wrong-provider reply must never reach task`);
-      assert.doesNotMatch(state, UNTRUSTED, `${s.name}: wrong-provider reply must never reach saved state`);
-      assert.match(sectionText(task, "Blockers"), new RegExp(`^- Stopped by the workflow in the corrections of HX-004 \\(${s.code}\\):`), s.name);
-    }
-  });
-
-  it("discards reply when answering thread provider cannot be verified", async (t) => {
-    const { run, task, state } = await runCase(t, {
-      wrongProvider: false,
-      failShowThread: true,
-      hook: async ({ server }) => {
-        server.cancelAll("Not now.");
-        return { outcome: "done", value: BLOCKED_REPLY };
-      },
-    });
-    assert.equal(run.status, "cancelled");
-    assert.doesNotMatch(task, UNTRUSTED);
-    assert.doesNotMatch(state, UNTRUSTED);
-    assert.match(sectionText(task, "Blockers"), /^- Stopped by the workflow in the corrections of HX-004 \(cancelled\):/);
-  });
-
-  it("matching-provider control preserves a valid BLOCKED summary on cancellation", async (t) => {
-    const { run, task } = await runCase(t, {
-      wrongProvider: false,
-      hook: async ({ server }) => {
-        server.cancelAll("Not now.");
-        return { outcome: "done", value: BLOCKED_REPLY };
-      },
-    });
-    assert.equal(run.status, "cancelled");
-    assert.match(sectionText(task, "Blockers"), /UNTRUSTED-BLOCKER-MARKER/);
-    assert.match(sectionText(task, "Work Completed"), /UNTRUSTED-WORK-MARKER/);
-  });
 });
 
 describe("cancellation visibility", { concurrency: 4 }, () => {
-  it("reports 'no profile selected' when cancelled before selection, even if an earlier run wrote run details", async (t) => {
+  it("reports 'no profile selected' when cancelled before selection, also in a task that had a run", async (t) => {
     const project = await makeProject(t, { agents: agentsFile({ profile: "cobalt" }) });
     const s1 = createServer({ agent: standIns({ verdicts: ["APPROVED"] }), profiles: CUSTOM_MULTI });
     assert.equal((await s1.start(project.input)).status, "completed");
-    assert.equal((await project.readRunProfile()).alias, "cobalt");
 
     const s2 = createServer({ agent: standIns({ verdicts: [] }), profiles: CUSTOM_MULTI });
     s2.cancelsAt = "before prepare";
@@ -665,23 +429,19 @@ describe("cancellation visibility", { concurrency: 4 }, () => {
     assert.doesNotMatch(s2.notifications[0].message, /cobalt/);
   });
 
-  it("reports verified profile and entry source when cancelled between stages or after session loss", async (t) => {
-    {
+  it("reports the profile when cancelled between stages, and none when T3 Code was down", async (t) => {
+    const cancelled = async (prepare) => {
       const project = await makeProject(t, { agents: agentsFile({ profile: "cobalt" }) });
-      const server = createServer({ agent: standIns({ verdicts: ["CHANGES_REQUESTED"] }), profiles: CUSTOM_MULTI });
-      server.cancelsAt = "before decide 2";
-      const run = await server.start(project.input);
-      assert.equal(run.status, "cancelled");
-      assert.match(server.notifications[0].message, /Account profile: cobalt \(source: table\)\./);
-    }
-    {
-      const project = await makeProject(t, { agents: agentsFile({ profile: "" }) });
       const server = createServer({ agent: standIns({ verdicts: ["CHANGES_REQUESTED", "APPROVED"] }), profiles: CUSTOM_MULTI });
+      prepare(server);
+      assert.equal((await server.start(project.input)).status, "cancelled");
+      return server.notifications[0].message;
+    };
+    assert.match(await cancelled((server) => (server.cancelsAt = "before decide 2")), /Account profile: cobalt \(source: table\)\./);
+    const whileDown = (server) => {
       server.beforeReturn = () => server.cancelAll("Not now.");
       server.crashAt("before HX-005 reviewer.implementation 2 of 3");
-      const run = await server.start(project.input);
-      assert.equal(run.status, "cancelled");
-      assert.match(server.notifications[0].message, /Account profile: amber \(source: machine\)\./);
-    }
+    };
+    assert.match(await cancelled(whileDown), /Account profile: no profile selected\./);
   });
 });

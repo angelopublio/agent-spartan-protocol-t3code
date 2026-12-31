@@ -33,6 +33,7 @@ The implementation review workflow never starts an arbiter. When the implementat
 ## Spartan tasks
 
 Review cycles: 3
+Mid-task changes allowed: hosts
 
 Task files are written in English and live outside this repository, in the folder set by the local Git setting `spartan.opsRoot`. If it is not set, stop and ask the human.
 

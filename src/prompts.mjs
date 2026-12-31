@@ -84,19 +84,14 @@ SPARTAN-BLOCKER:
 
 /** A correction: the implementer changes the code, and the workflow writes the task. */
 export function correctionBrief({ decision, taskNumber, taskFile, repository }) {
-  const { handoff, heading, partial } = decision;
+  const { handoff, heading } = decision;
   const permission = "writable, in the code repository only";
   const answer = "answer `SPARTAN-RESULT: BLOCKED`, as below";
   return `Act as implementer. Correct what an implementation review asks for. The workflow that started this round keeps the task file: it already recorded the review, and it records your work from the summary below.
 
 ${factsOf({ repository, taskNumber, task: taskFile, decision, role: "implementer", permission, verdict: "CHANGES_REQUESTED, already recorded", answer })}
 
-1. Read the repository's own instructions, the whole task file and the current changes of the repository.${
-    partial
-      ? `
-   An earlier round of these corrections was stopped before it ended, and its edits may be in the code, some of them half-made. Look at them first. Keep what is right, finish what is partial and undo what is wrong.`
-      : ""
-  }
+1. Read the repository's own instructions, the whole task file and the current changes of the repository.
 2. Correct every blocking finding of the review below this heading in the task file, and do only what is missing:
 
    ${heading}

@@ -8,17 +8,15 @@ import { describe, it } from "node:test";
 import { readSummary } from "../../src/replies.mjs";
 import { checkClosed, decide, readProject } from "../../src/rules.mjs";
 import { isOnlyLaterLimitChange, parseTask, sectionText } from "../../src/task-file.mjs";
-import { hashOf } from "../../src/task-store.mjs";
-import { blockCorrection, issueReview, recordReview, resumeCorrection, stopCorrection } from "../../src/task-text.mjs";
+import { blockCorrection, issueReview, recordReview } from "../../src/task-text.mjs";
 import { complete, setFields, summaryText } from "../support/agents.mjs";
 import { addDecision, agentsFile, envelope, FREEZE, limitChange, replyText, TASK_PATH, taskText } from "../support/project.mjs";
 
 const project = readProject(agentsFile());
-const CODE = { head: "main 1", refs: "1", index: "1", tracked: "1", untracked: "1" };
 const today = "2026-03-04";
 const TASK = taskText();
-const ask = (text, { reply = null, state = null } = {}) =>
-  decide({ run: "run-1", text, taskPath: TASK_PATH, replies: reply ? [{ handoff: "HX-004", text: reply }] : [], project, confirmedLimit: null, startLimits: null, state, code: CODE });
+const ask = (text, { reply = null, by = null } = {}) =>
+  decide({ text, taskPath: TASK_PATH, replies: reply ? [{ handoff: "HX-004", text: reply }] : [], project, confirmedLimit: null, startLimits: null, recorded: by });
 const swap = (text, old, put) => {
   assert.equal(text.split(old).length, 2, `"${old}" is there once`);
   return text.replace(old, () => put);
@@ -261,7 +259,7 @@ describe("the variations of each line that the workflow reads", () => {
 describe("the end of a closing round", () => {
   const REPLY = replyText("HX-004", "APPROVED");
   const opened = recordReview(TASK, { decision: ask(TASK, { reply: REPLY }), reply: REPLY, project, taskPath: TASK_PATH, today });
-  const closing = ask(opened, { reply: REPLY, state: { handoff: "HX-004", kind: "closing", run: "run-1", since: 1, partial: false, project: CODE, from: hashOf("before"), expected: hashOf(opened) } });
+  const closing = ask(opened, { reply: REPLY, by: "HX-004" });
   const completed = complete(opened, "HX-005");
   const close = (section) => checkClosed({ before: opened, after: completed.replace(/(## Next Handoff\n\n)[\s\S]*$/, () => `## Next Handoff\n\n${section}\n`), decision: closing, taskPath: TASK_PATH, host: "Claude Code" });
   const blocks = (path) => envelope("HX-001", { taskPath: path }).replaceAll(/^- Handoff.*\n| \(handoff HX-001\)/gm, "");
@@ -352,37 +350,26 @@ describe("nothing disappears", () => {
     });
   }
 
-  it("the end of a correction, the block of a stop and the write that clears it", () => {
+  it("the end of a correction, in both ways", () => {
     const reply = replyText("HX-004", "CHANGES_REQUESTED");
     const decision = ask(TASK, { reply });
     const correction = { handoff: "HX-004", nextHandoff: "HX-005", number: 1, limit: 3, verdict: "CHANGES_REQUESTED" };
     const request = { decision: correction, project, taskPath: TASK_PATH, today };
     const halfway = recordReview(TASK, { decision, reply, project, taskPath: TASK_PATH, today });
     const summary = readSummary(summaryText("HX-004"), "HX-004");
-    const stopped = stopCorrection(halfway, { handoff: "HX-004", code: "settings", reason: "A setting.", confirmed: true, today });
-    const sections = ["# Last items", "## Objective", "## Acceptance Criteria", "## Decisions", "## Work Completed", "## Evidence", "## Review"];
+    const sections = ["# Last items", "## Objective", "## Acceptance Criteria", "## Decisions", "## Work Completed", "## Evidence", "## Review", "## Blockers"];
     for (const [form, mark] of Object.entries(GAPS)) {
-      const [ended, resumed] = [new Set(), new Set()];
+      const ended = new Set();
       for (const { place, breaks, gap, marked } of gaps(halfway, mark)) {
         const what = `${form}, between ${gap}`;
         const { problems } = parseTask(marked);
         assert.equal(problems.length > 0, breaks,`${what}: ${problems}`);
         if (problems.length > 0) continue;
         ended.add(place);
-        const writes = [issueReview(marked, { ...request, summary }), blockCorrection(marked, { ...request, summary, reason: "It waits." }), stopCorrection(marked, { handoff: "HX-004", code: "settings", reason: "A setting.", confirmed: true, today })];
+        const writes = [issueReview(marked, { ...request, summary }), blockCorrection(marked, { ...request, summary, reason: "It waits." })];
         writes.forEach((written, i) => stays(written, `write ${i}, ${what}`));
       }
-      for (const { place, breaks, gap, marked } of gaps(stopped, mark)) {
-        const what = `resume, ${form}, between ${gap}`;
-        const again = ask(marked, { reply, state: { handoff: "HX-004", kind: "stopped", run: "run-1", since: 1, partial: true, project: CODE, from: hashOf("before"), expected: hashOf(marked), after: marked } });
-        // With a line of another hand beside it, the block is not only the one that the workflow made.
-        assert.equal(again.action ?? "stop", breaks || place === "## Blockers" ? "stop" : "resume", `${what}: ${again.stop?.reason}`);
-        if (again.stop) continue;
-        resumed.add(place);
-        stays(resumeCorrection(marked, { decision: again, today }), what);
-      }
-      assert.deepEqual([...resumed].filter((place) => place !== "---"), sections, form);
-      assert.deepEqual([...ended].filter((place) => place !== "---"), [...sections, "## Blockers"], form);
+      assert.deepEqual([...ended].filter((place) => place !== "---"), sections, form);
     }
   });
 

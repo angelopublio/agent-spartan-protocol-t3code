@@ -12,21 +12,18 @@ export const HOSTS = Object.freeze({
     kind: "codex",
     effortOption: "reasoningEffort",
     invocation: Object.freeze({ kind: "command", value: "$spartan" }),
-    settleOnStop: false,
     vendor: () => "OpenAI",
   }),
   "Claude Code": Object.freeze({
     kind: "claude",
     effortOption: "effort",
     invocation: Object.freeze({ kind: "command", value: "/spartan" }),
-    settleOnStop: false,
     vendor: () => "Anthropic",
   }),
   Antigravity: Object.freeze({
     kind: "antigravity",
     effortOption: "thought_level",
     invocation: Object.freeze({ kind: "prose", value: "Name the spartan skill and use the prompt below." }),
-    settleOnStop: true,
     vendor: (model) => {
       if (typeof model !== "string") return null;
       const found = ANTIGRAVITY_VENDORS.find(([pattern]) => pattern.test(model.trim()));

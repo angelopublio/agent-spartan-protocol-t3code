@@ -371,59 +371,12 @@ export function issueReview(text, { decision, summary, project, taskPath, today 
     .done();
 }
 
-/**
- * The write that ends a correction that its implementer did not finish. It asks for a decision. With
- * `stopped`, the run had also stopped for a reason of its own.
- */
-export function blockCorrection(text, { decision, summary, reason, project, today, stopped = null }) {
+/** The write that ends a correction that its implementer did not finish. It asks for a decision. */
+export function blockCorrection(text, { decision, summary, reason, project, today }) {
   const { handoff } = decision;
-  const alive = stopped && !stopped.confirmed ? ", and the end of the implementer's agent could not be confirmed" : "";
-  const also = stopped ? `\n- The workflow also stopped (${stopped.code})${alive}: ${oneLine(stopped.reason)}` : "";
   return addWork(edit(text), { handoff, summary, route: project?.implementer, role: "implementer" })
     .fields({ current_role: "implementer", updated_at: today, ...BLOCKED })
-    .block(`${nested(`The implementer did not finish the corrections of ${handoff}:`, reason).trimEnd()}${also}`)
+    .block(nested(`The implementer did not finish the corrections of ${handoff}:`, reason).trimEnd())
     .replace("Next Action", `The human decides how the corrections of ${handoff} go on. The code may have a part of them.`)
     .done();
 }
-
-const oneLine = (text) => {
-  const line = text.replace(/\s+/g, " ").trim();
-  return line.length > 600 ? `${line.slice(0, 600)}…` : line;
-};
-const OWN_STOP = /^- Stopped by the workflow in the corrections of (HX-\d+) \([a-z-]+\): .+$/;
-
-/**
- * The write that a stop leaves in the middle of a correction. With the end of the agent
- * confirmed, and with what the workflow had saved still `whole`, the blocker has the form that a new
- * run knows. Without one of them, a person must look first.
- */
-export function stopCorrection(text, { handoff, code, reason, confirmed, whole = true, today }) {
-  const goesOn = confirmed && whole;
-  const doubt = confirmed ? "what the workflow had saved of them is not whole" : "the end of the implementer's agent could not be confirmed";
-  const entry = goesOn
-    ? `- Stopped by the workflow in the corrections of ${handoff} (${code}): ${oneLine(reason)}`
-    : `- The corrections of ${handoff} stopped (${code}), and ${doubt}: ${oneLine(reason)}`;
-  const action = goesOn
-    ? `The human deals with what stopped the corrections of ${handoff}. If the task and the code stay as this stop left them, a new run of the workflow goes on with the corrections. If one of them changes, the human finishes the corrections by hand from the findings in \`## Review\`, clears the block and issues the handoff of the next review. The code may have a part of the corrections.`
-    : `The human checks that the agent has ended, what it answered in its conversation and what it left in the code. Then another round finishes the corrections of ${handoff} from the findings in \`## Review\`.`;
-  return edit(text)
-    .fields({ current_role: "implementer", updated_at: today, ...BLOCKED })
-    .block(entry)
-    .replace("Next Action", action)
-    .done();
-}
-
-/** The workflow's own stop in `## Blockers`: its handoff, and whether nothing else is there. */
-export function readOwnStop(blockers) {
-  const lines = blockers.split("\n").filter((line) => line.trim() !== "");
-  const own = lines.map((line) => line.match(OWN_STOP)?.[1]).filter(Boolean);
-  return own.length === 0 ? null : { handoff: own[0], alone: lines.length === 1 };
-}
-
-/** The write with which a new run takes up a correction that the workflow had stopped. */
-export const resumeCorrection = (text, { decision, today }) =>
-  edit(text)
-    .fields({ status: "active", phase: "implementing", next_role: "implementer", updated_at: today })
-    .replace("Blockers", "None.")
-    .replace("Next Action", correctionsOf(decision))
-    .done();

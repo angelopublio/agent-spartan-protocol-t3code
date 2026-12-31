@@ -118,7 +118,7 @@ export async function listReplies(folder) {
 export const storeReply = (folder, handoff, text) => createWhole(folder, `${handoff}${SUFFIX}.txt`, text);
 
 /** Keeps a refused reply for the human, under a name that nothing reads back. */
-export const keepRefusedReply = async (folder, handoff, text) => (await keepRefused(folder, handoff, SUFFIX, text)).file;
+export const keepRefusedReply = (folder, handoff, text) => keepRefused(folder, handoff, SUFFIX, text);
 
 const PLAN_SUFFIX = "-plan-review";
 const PLAN_FILE = /^(HX-(?:(?!000)\d{3}|[1-9]\d{3,}))-([0-9a-f]{12})-limit-([1-9]\d*)-plan-review\.txt$/;

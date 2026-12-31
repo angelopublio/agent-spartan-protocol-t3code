@@ -1,36 +1,34 @@
-// Every way out of a stage, for each role. A change of HEAD or of a Git ref is always told, a result
-// counts only with everything that proves it, and a saved end that is not whole is never cleared.
+// Every way out of a stage, for each role. A change of HEAD or of a Git ref is always told, nothing is
+// written on the way out, and a result counts only with everything that proves it.
 
 import assert from "node:assert/strict";
-import { rm, writeFile } from "node:fs/promises";
-import path from "node:path";
+import { rm } from "node:fs/promises";
 import { describe, it } from "node:test";
 
-import { sectionText } from "../src/task-file.mjs";
-import { standIns, summaryText } from "./support/agents.mjs";
-import { createServer, loseDisk } from "./support/engine.mjs";
+import { standIns } from "./support/agents.mjs";
+import { createServer } from "./support/engine.mjs";
 import { git, makeProject } from "./support/project.mjs";
 
 const LOOP = ["CHANGES_REQUESTED", "APPROVED"];
 const ROLES = {
-  reviewer: { label: "HX-004 reviewer.implementation 1 of 3", verdicts: LOOP, last: "reviewer: working" },
-  corrector: { label: "HX-004 implementer 1 of 3", verdicts: LOOP, last: "corrector: corrected" },
-  closer: { label: "HX-005 implementer 1 of 3", verdicts: ["APPROVED"], last: "closer: closed" },
+  reviewer: { label: "HX-004 reviewer.implementation 1 of 3", verdicts: LOOP, last: "reviewer: working", writes: 0 },
+  corrector: { label: "HX-004 implementer 1 of 3", verdicts: LOOP, last: "corrector: corrected", writes: 1 },
+  closer: { label: "HX-005 implementer 1 of 3", verdicts: ["APPROVED"], last: "closer: closed", writes: 1 },
 };
-const REFS = /changed(?: during the review)?:? HEAD/;
+const REFS = /changed(?: during the review)?:? (?:[a-z ]+, )*HEAD/;
+const UNCOMPARED = /could not be compared with before the stage; look at the task and at the old conversation\./;
 const agentsIn = (events) => events.filter((event) => event.startsWith("agent HX")).map((event) => event.slice(6));
 const commit = (project) => git(project.repository, "commit", "-qam", "not allowed");
 const asks = ({ thread, waitForever }) => ((thread.pendingRequestCount = 1), waitForever());
 const cancels = ({ server, waitForever }) => (server.cancelAll("Not now."), waitForever());
-const edits = (project) => project.changeTask((text) => text.replace("Keep it small", "Keep it large"));
 
 /** Runs until the agent of `role` reaches its last point, where `act` happens. Gives what the human read. */
-async function leaves(t, role, act, { prepare = () => {}, ...options } = {}) {
+async function leaves(t, role, act, { prepare = () => {} } = {}) {
   const { verdicts, last } = ROLES[role];
   const project = await makeProject(t);
   let done = false;
   const once = (request) => (done ? undefined : ((done = true), act({ ...request, project })));
-  const server = createServer({ agent: standIns({ verdicts, on: { [last]: once } }), ...options });
+  const server = createServer({ agent: standIns({ verdicts, on: { [last]: once } }) });
   prepare(server, project);
   const run = await server.start(project.input);
   assert.ok(done, `it did not get there: ${run.detail}`);
@@ -40,6 +38,7 @@ async function leaves(t, role, act, { prepare = () => {}, ...options } = {}) {
 }
 
 describe("a commit is told at every way out", { concurrency: 8 }, () => {
+  const goesDown = ({ server, step }, role) => server.crashAt(`agent ${step.name}: ${ROLES[role].last.split(": ")[1]}`);
   const EXITS = {
     "the end": { act: async () => undefined },
     "a stop": { act: asks },
@@ -47,100 +46,54 @@ describe("a commit is told at every way out", { concurrency: 8 }, () => {
     "a second try": { act: async ({ tryAgain }) => void tryAgain() },
     "a result with no proof": { act: async ({ step }) => void (step.attempts = null) },
     "a cancellation": { act: cancels },
-    // What the check compares is gone, so its step fails on the way.
-    "an exception in the check": { act: ({ project }) => rm(project.taskFile), code: "unexpected" },
-    "a crash": { act: async ({ server, step }) => server.crashAt(`agent ${step.name}: ${step.name.includes("reviewer") ? "working" : step.name.includes("HX-005") ? "closed" : "corrected"}`), code: "interrupted" },
+    // What the check compares is gone, so its step fails on the way, and nothing can be compared.
+    "an exception in the check": { act: ({ project }) => rm(project.taskFile), code: "unexpected", forgets: true },
+    "a crash": { act: async (request, role) => goesDown(request, role), code: "interrupted" },
+    // A server that has just started knows nothing of the run.
     "a cancellation while T3 Code is down": {
-      act: async ({ server, step }) => {
-        server.beforeReturn = () => server.cancelAll("Not now.");
-        server.crashAt(`agent ${step.name}: ${step.name.includes("reviewer") ? "working" : step.name.includes("HX-005") ? "closed" : "corrected"}`);
+      act: async (request, role) => {
+        request.server.beforeReturn = () => request.server.cancelAll("Not now.");
+        goesDown(request, role);
       },
-      forgets: ["reviewer"],
+      forgets: true,
     },
   };
-  for (const role of Object.keys(ROLES)) {
-    for (const [name, { act, code, forgets = [] }] of Object.entries(EXITS)) {
+  for (const [role, { writes }] of Object.entries(ROLES)) {
+    for (const [name, { act, code, forgets = false }] of Object.entries(EXITS)) {
       it(`${role}, ${name}`, async (t) => {
-        const { said, run } = await leaves(t, role, async (request) => (await commit(request.project), act(request)));
+        const { said, run, server } = await leaves(t, role, async (request) => (await commit(request.project), act(request, role)));
         if (code) assert.match(said, new RegExp(`stopped \\(${code}\\)`));
         assert.equal(run.status, name.startsWith("a cancellation") ? "cancelled" : "stopped");
-        // Before the first record nothing is kept, so a server that has just started has nothing to compare with.
-        assert.match(said, forgets.includes(role) ? /HEAD and the refs were not checked, because nothing is left to compare/ : REFS);
+        assert.match(said, forgets ? UNCOMPARED : REFS);
+        assert.equal(server.events.filter((event) => event.startsWith("task write")).length, writes, "nothing is written on the way out");
       });
 
       it(`${role}, ${name}, without a commit: nothing is said about one`, async (t) => {
         if (["the end", "an exception in the check"].includes(name)) return;
-        const { said } = await leaves(t, role, act);
+        const { said } = await leaves(t, role, (request) => act(request, role));
         assert.doesNotMatch(said, REFS);
-        // Without the number of tries, the end of an implementer is not confirmed either.
-        if (name !== "a result with no proof") assert.doesNotMatch(said, /may still change/);
       });
     }
 
-    for (const [name, act] of [["a stop", asks], ["a cancellation", cancels]]) {
-      if (role === "reviewer") continue; // Codex's processes may be of other conversations while T3 Code is up.
-      it(`${role}, ${name}, and the commit comes only after it, before the agent ends`, async (t) => {
-        const prepare = (server, project) => {
-          const { findSurvivor } = server.host;
-          let asked = 0;
-          server.host.findSurvivor = async (request) => {
-            if ((asked += 1) === 2) await commit(project);
-            return findSurvivor(request);
-          };
+    for (const name of ["a stop", "a cancellation"]) {
+      it(`${role}, ${name}, and the commit comes only after it, before the comparison`, async (t) => {
+        const late = async (request) => {
+          request.thread.pendingRequestCount = name === "a stop" ? 1 : 0;
+          if (name === "a cancellation") request.server.cancelAll("Not now.");
+          // The turn that is being ended still has its last moment.
+          return request.waitForever().catch(async (error) => (await commit(request.project), Promise.reject(error)));
         };
-        assert.match((await leaves(t, role, act, { prepare })).said, REFS);
-      });
-
-      it(`${role}, ${name}, and the end of the agent is not confirmed: that is told`, async (t) => {
-        const { said, project } = await leaves(t, role, act, { lingers: null });
-        if (role === "closer") assert.match(said, /HEAD and the refs may still change, because the end of the agent was not confirmed: .+still running/);
-        else assert.match(sectionText(await project.readTask(), "Blockers"), /the end of the implementer's agent could not be confirmed/);
+        assert.match((await leaves(t, role, late)).said, REFS);
       });
     }
   }
 
-  it("a cancellation whose own checks cannot be made: that is told", async (t) => {
+  it("a cancellation whose comparison cannot be made: that is told", async (t) => {
     for (const role of Object.keys(ROLES)) {
-      const noSetting = await leaves(t, role, async (request) => (await git(request.project.repository, "config", "--unset", "spartan.opsRoot"), cancels(request)));
-      assert.match(noSetting.said, /could not be checked: look at the task, at HEAD and at the refs\. .+spartan\.opsRoot/);
-      assert.match(noSetting.said, /Account profile: example \(source: table\)\./);
-      const noRead = await leaves(t, role, async (request) => (await rm(path.join(request.project.repository, ".git/HEAD")), cancels(request)));
-      assert.match(noRead.said, /could not be checked: look at the task, at HEAD and at the refs\. Account profile: example \(source: table\)\.$/);
+      const { said } = await leaves(t, role, async (request) => (await rm(`${request.project.repository}/.git/HEAD`), cancels(request)));
+      assert.match(said, UNCOMPARED);
+      assert.match(said, /Next step: .+Account profile: example \(source: table\)\.$/);
     }
-  });
-
-  it("another hand changes the task too, at each moment of a correction that ends", async (t) => {
-    const before = (server, project) => {
-      const { replaceFile } = server.host;
-      let writes = 0;
-      server.host.replaceFile = async (file, ...rest) => {
-        if (file.endsWith(".md") && (writes += 1) === 2) await edits(project);
-        return replaceFile(file, ...rest);
-      };
-    };
-    const changes = async (request, act) => (await commit(request.project), await edits(request.project), act(request));
-    for (const act of [asks, cancels]) {
-      const during = await leaves(t, "corrector", (request) => changes(request, act));
-      const write = await leaves(t, "corrector", async (request) => (await commit(request.project), act(request)), { prepare: before });
-      for (const { said, project } of [during, write]) {
-        assert.match(said, /Another hand changed the task/);
-        assert.match(said, REFS);
-        assert.match(await project.readTask(), /Keep it large[\s\S]+## Blockers\n\nNone\./);
-      }
-    }
-  });
-
-  it("another hand changed the task of a correction that an earlier run left: a new run tells of the commit", async (t) => {
-    const project = await makeProject(t);
-    const server = createServer({ agent: standIns({ verdicts: LOOP }) });
-    const disk = loseDisk(server, "before state write 2");
-    await server.start(project.input);
-    disk.restore();
-    await commit(project);
-    await edits(project);
-    const run = await server.start(project.input);
-    assert.match(run.detail, /stopped \(resume\).+Another hand changed the task/);
-    assert.match(run.detail, REFS);
   });
 });
 
@@ -184,49 +137,6 @@ describe("a result counts only with its proof", { concurrency: 8 }, () => {
           const refusedReply = code === "second-try" ? ["HX-004-implementation-review.not-captured.txt"] : [];
           assert.deepEqual(files, role === "reviewer" ? refusedReply : ["HX-004-implementation-review.txt"]);
           assert.doesNotMatch(await project.readTask(), /a count of 0 returns/);
-        });
-      }
-    }
-  }
-});
-
-describe("a saved end that is not whole is never cleared by a run", { concurrency: 8 }, () => {
-  const half = ({ project }) => writeFile(path.join(project.repository, "src/last-items.mjs"), "export const half = true;\n");
-  const ENDS = {
-    refused: { act: async () => ({ outcome: "done", value: summaryText("HX-004", { result: "BLOCKED", blocker: "An API is missing." }) }) },
-    unconfirmed: { act: async (request) => (await half(request), asks(request)), lingers: null },
-    stopped: { act: async (request) => (await half(request), asks(request)) },
-    finished: { act: async () => undefined },
-  };
-  const FIELDS = ["handoff", "kind", "run", "since", "from", "expected", "project", "partial", "after"];
-  for (const [kind, { act, lingers = 8 }] of Object.entries(ENDS)) {
-    for (const field of FIELDS) {
-      for (const way of ["the same run", "a new run"]) {
-        it(`${kind}, without ${field}, ${way}`, async (t) => {
-          const project = await makeProject(t);
-          const on = { "corrector: corrected": (request) => act({ ...request, project }) };
-          const same = way === "the same run";
-          const server = createServer({ agent: standIns({ verdicts: LOOP, on }), crashes: same ? ["before task write 2"] : [], lingers });
-          let spoiled = false;
-          const spoil = async () => {
-            if (spoiled) return;
-            spoiled = true;
-            assert.equal((await project.readState()).kind, kind);
-            await project.changeState((state) => ({ ...state, [field]: undefined }));
-            server.events.push("mark");
-          };
-          if (same) server.beforeReturn = spoil;
-          const disk = same ? null : loseDisk(server, "before task write 2");
-          await server.start(project.input);
-          disk?.restore();
-          server.endProcesses();
-          await spoil();
-          for (let i = 0; i < 3; i += 1) {
-            const run = await server.start(project.input);
-            assert.equal(run.status, "stopped", run.detail);
-            assert.doesNotMatch(sectionText(await project.readTask(), "Blockers"), /^- Stopped by the workflow/);
-          }
-          assert.deepEqual(agentsIn(server.events.slice(server.events.indexOf("mark"))), []);
         });
       }
     }

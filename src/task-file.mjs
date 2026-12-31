@@ -408,13 +408,27 @@ export function findLeftover(task, taskPath) {
   return suggests ? null : "No handoff is pending, and `## Next Handoff` still holds a block.";
 }
 
+// The value of every line of the `## Spartan tasks` section that has this name.
+function readSetting(agentsText, name) {
+  const lines = blankCodeBlocks(agentsText.split(/\r?\n/));
+  const form = new RegExp(`^(?:[-*+]\\s+)?${name}:\\s*(.*?)\\s*$`);
+  return findSections(lines, "Spartan tasks").flatMap(({ start, end }) => lines.slice(start, end).flatMap((line) => line.match(form)?.[1] ?? []));
+}
+
 /** `Review cycles` from the `## Spartan tasks` section, or null when it is not one positive integer. */
 export function readReviewCycles(agentsText) {
-  const lines = blankCodeBlocks(agentsText.split(/\r?\n/));
-  const values = findSections(lines, "Spartan tasks").flatMap(({ start, end }) =>
-    lines.slice(start, end).flatMap((line) => line.match(/^(?:[-*+]\s+)?Review cycles:\s*(.*?)\s*$/)?.[1] ?? []),
-  );
+  const values = readSetting(agentsText, "Review cycles");
   return values.length === 1 && /^[1-9]\d*$/.test(values[0]) ? Number(values[0]) : null;
+}
+
+/** What may differ from one run of a task to the next, in the order from the narrowest value. */
+export const MID_TASK_CHANGES = ["none", "hosts", "hosts and account profile"];
+
+/** `Mid-task changes allowed` from the same section: `none` without a line, or null when it is not one of the values. */
+export function readMidTaskChanges(agentsText) {
+  const values = readSetting(agentsText, "Mid-task changes allowed");
+  if (values.length === 0) return "none";
+  return values.length === 1 && MID_TASK_CHANGES.includes(values[0]) ? values[0] : null;
 }
 
 /** The limit of `phase` that applies to review `number`; null when it cannot be told. */

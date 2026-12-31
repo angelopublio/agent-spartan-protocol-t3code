@@ -84,7 +84,7 @@ test("approved, and a decision is missing: the closing round blocks the task, an
   const close = (text, handoff) => setFields(complete(text, handoff), { status: "blocked" }).replace("## Blockers\n\nNone.", "## Blockers\n\n- The human chooses the name.");
   const server = createServer({ agent: standIns({ verdicts: ["APPROVED"], close }) });
   const run = await server.start(project.input);
-  assert.match(run.detail, /^Task 0002, HX-005: stopped \(blocked\)\. .+The human chooses the name\. Account profile: example \(source: table\)\. Next step: /);
+  assert.match(run.detail, /^Task 0002, HX-005: stopped \(blocked\)\. .+The human chooses the name\. Account profile: example \(source: table\)\. .+The original changed: the task file\. .+Next step: Read what blocks the task/);
   assert.deepEqual(server.notifications, [{ title: "Spartan 0002: stopped", message: run.detail }]);
 });
 

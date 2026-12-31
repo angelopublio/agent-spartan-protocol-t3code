@@ -39,7 +39,7 @@ t3 workflow start spartan-plan-review \
 
 Add `"confirmedLimit": 5` (or `"manual"`) when the task records a plan limit change that is yours. A limit change added during a plan review is not accepted: the reply is refused with `original-changed`.
 
-**What it does not detect, and ways on after a stop.** Because Antigravity reviews in Auto and Claude Code corrects in Auto, either agent could write outside the copy; on every stop, interruption or cancellation of a plan stage, the workflow compares the code repository, the task and the stored replies against the snapshot from before the stage (or says when comparison was unavailable), and detects no changes in other folders. On a stop or interruption after a plan reviewer starts, the workflow ends the agent and pauses 15 seconds. If T3 Code goes down, the run writes nothing more, starts no agent and stops with `interrupted`; if a write or reply store may have completed before the crash, the notice reports what is on disk and asks you to look at the task and at the old conversation. Before starting a new run after a stop, interruption or cancellation, check in T3 Code that the old conversation has ended, because this workflow does not confirm it. A new run reuses a stored reply for the same task text and effective limit, and makes an unfinished correction again from the beginning. After a block, an arbiter handoff, a limit mismatch or a `task-changed` stop, handle the task by hand (or restore the reviewed task text).
+**What it does not detect, and ways on after a stop.** Because Antigravity reviews in Auto and Claude Code corrects in Auto, either agent could write outside the copy; on every stop, interruption or cancellation of a plan stage, the workflow compares the code repository, the task and the stored replies against the snapshot from before the stage (or says when comparison was unavailable), and detects no changes in other folders. A run ends by [the same rule](#when-a-run-stops) as the implementation review, with no pause after a planner, and it too stops with `interrupted` when [T3 Code goes down](#when-t3-code-goes-down). Before starting a new run after a stop, interruption or cancellation, check in T3 Code that the old conversation has ended, because this workflow does not confirm it. A new run reuses a stored reply for the same task text and effective limit, and makes an unfinished correction again from the beginning. After a block, an arbiter handoff, a limit mismatch or a `task-changed` stop, handle the task by hand (or restore the reviewed task text).
 
 ## Implementation review workflow
 
@@ -53,6 +53,8 @@ You start a run for one named task whose implementation is waiting for a review.
 You get a notification when the task is completed, when work is left, or when the run stops and needs you.
 
 The workflow never decides a verdict and never completes a task. It copies what the reviewer returned and applies the protocol's rules. The task file has all that another tool or a person needs to go on at any point.
+
+A run never goes on after T3 Code went down, and never from the middle of a round of an earlier run. See [When a run stops](#when-a-run-stops).
 
 ### Before you use it
 
@@ -80,14 +82,15 @@ Each project gets one folder `<name>-<hash>` below `~/.cache/spartan-t3code`, wh
 
 ### Prerequisites
 
-- macOS. The workflow confirms there that an agent has ended. On other systems it cannot, so nothing goes on by itself after a stop in a correction or after T3 Code goes down, and there is no desktop notification.
+- macOS. On other systems there is no desktop notification.
 - T3 Code 0.1.18, with Workflows on (Settings, Labs).
-- **"Continue threads after restarts" off** in T3 Code (Settings, Maintenance), for all projects and for each one. It is on until you turn it off. With it on, T3 Code resumes an agent by itself after a crash, while the workflow decides, and two agents could change the same files. The run [checks this setting](#the-restart-setting) and does not start an agent while it is on.
+- **"Continue threads after restarts" off** in T3 Code (Settings, Maintenance), for all projects and for each one. It is on until you turn it off. With it on, T3 Code resumes an agent by itself after a crash, while the run has ended and you go on with the task, and two agents could change the same files. The run [checks this setting](#the-restart-setting) and does not start an agent while it is on.
 - The active hosts for the workflow you run signed in to T3 Code with the Spartan skill available, and with Auto available where the pairings table uses `auto`. Unused hosts need neither a login nor a profile mapping.
   - For Antigravity, make the Spartan skill available once (in `~/.gemini/config/skills` or configured via `skills.json`). The workflow does not scan skill directories at launch; the reviewer and closing briefs invoke the skill, while the correction briefs do not use a skill command.
 - A code repository with an `AGENTS.md` that has:
   - an `## Agent hosts` table with an `Account profile` column declaring the active rows for the workflow you run;
-  - `Review cycles: <number>` under `## Spartan tasks`.
+  - `Review cycles: <number>` under `## Spartan tasks`;
+  - optionally, `Mid-task changes allowed: <value>` in the same section, with `none`, `hosts` or `hosts and account profile`. No line means `none`. It says what may change between two runs of the same task in the implementation review: nothing, the hosts, or the hosts and the account profile. A run that is going on keeps what it started with. Models and efforts are free with every value. [Account profiles](#profile-setup-and-continuity) has what each value does.
 - An account profiles registry at `~/.spartan-account-profiles/profiles.json` mapping each profile alias to opaque T3 Code provider instance IDs for the active hosts of the workflow you run (`Antigravity` and `Claude Code` for plan review; `Codex` and `Claude Code` or `Antigravity` for implementation review).
 - The task files in a folder outside the code repository, the operations root, at `spartan/tasks/NNNN-<slug>.md`. See [Where the tasks live](#where-the-tasks-live).
 - No Git submodule and no other repository inside the checkout, unless Git ignores it.
@@ -119,7 +122,9 @@ Only these roles start by themselves: `reviewer.plan`, and `planner` only for pl
 
 ### Supported agent host pairings
 
-Switch a project's implementer between `Claude Code` and `Antigravity` by changing the `implementer` row of its `## Agent hosts` table before first workflow use on a task. `Codex` reviews both implementation pairings. For plan review, `Antigravity` reviews `Claude Code`.
+Switch a project's implementer between `Claude Code` and `Antigravity` by changing the `implementer` row of its `## Agent hosts` table before the first run of a task. With `Mid-task changes allowed: hosts` or `hosts and account profile`, you can also change it between two runs of the same task. `Codex` reviews both implementation pairings. For plan review, `Antigravity` reviews `Claude Code`.
+
+Commit an edit of `AGENTS.md` alone before the new run. The reviewer gets your uncommitted work, so it would see that edit as a part of the implementation. Change the host, the model or the effort of the `reviewer.implementation` row only when no stored reply waits to be recorded, because a reply is compared with that row when it is recorded.
 
 | Binding | Host | Model vendor | Effort option | Runtime mode | Handoff invocation |
 | --- | --- | --- | --- | --- | --- |
@@ -147,7 +152,7 @@ A run looks for the profile in this order:
 
 Each run shows the profile it uses and where the name came from. It stops when the name is not registered on your machine, or when the rows have different names.
 
-A run keeps the accounts it started with until it ends, even if you change the profile in the meantime. For the implementation review, a new run of the same task stops before it starts if the profile or its accounts are not the same; the plan review resolves its accounts afresh on each new run.
+A run keeps the accounts it started with until it ends, even if you change the profile in the meantime. For the implementation review, a new run of the same task stops before any agent if the profile, a host or an account is not the one of the task's last run, unless the line `Mid-task changes allowed` of the project allows that change. The plan review resolves its accounts afresh on each new run.
 
 The name is only an alias: it holds no account or credential. Anyone who can see your `AGENTS.md` can see the name, including in a public repository or a screenshot. To avoid revealing the name of a company or client, choose an alias that does not identify them.
 
@@ -176,8 +181,18 @@ The name is only an alias: it holds no account or credential. Anyone who can see
 
 - **Where the IDs come from.** In T3 Code, the first account of each host has `codex`, `claudeAgent` or `antigravity` — the last one when its proposed name is kept. An added account gets an ID from its name, shown in **Add provider → Advanced → Instance ID** (for example `claudeAgent_work`). It can be edited while the account is being added and cannot change later.
 - **Sign-in and reply verification.** Each run checks that each agent thread ran on the selected provider instance ID for its host, and never adopts a reply from a different or unverified provider (including during stop handling or cancellation). Local diagnostics may include provider IDs; keep real IDs out of public repositories. Verifying which sign-in each ID represents in T3 Code is up to the human operator; replacing a sign-in behind an unchanged ID is outside what the workflow can detect.
-- **One profile and host binding per implementation task.** A run resolves the profile and required provider IDs once at entry inside the project queue and keeps that choice until it ends (existing checks on project files such as `AGENTS.md`, refs, limits and restart settings still apply during the run). For `spartan-implementation-review`, on first workflow use — an eligible pending review with no existing workflow state or reply files for that task, including after a manual review — the workflow saves an immutable `.spartan-t3code/NNNN-account-profile.json` under the operations root with the relative task path, alias and `phases.implementation` binding `reviewer.implementation` and `implementer` individually as `{ host, instanceId }`. Every new run or restart resumption resolves current inputs once and compares them with that record before dispatching an agent or writing to the task or round state. Moving the same alias between sources (`table`, `machine`) while keeping the alias, role hosts and required provider IDs unchanged is allowed between runs or on resumption and shows the new source. Unrelated edits to other profiles or unused hosts also pass. `spartan-plan-review` resolves the profile once at entry and keeps no profile record between runs.
-- **Run visibility.** For `spartan-implementation-review`, the verified entry alias and source for a run are kept in `.spartan-t3code/NNNN-run.json` (keyed by run ID) so run titles, stops, completions and cancellations — including after a crash — report the selected profile and source, or `no profile selected` if cancelled before selection.
+- **One profile and host binding per implementation task.** A run resolves the profile and required provider IDs once at entry inside the project queue and keeps that choice until it ends (the checks on project files such as `AGENTS.md`, on refs and on limits still apply during the run). At its first action in a task, `spartan-implementation-review` saves `.spartan-t3code/NNNN-account-profile.json` under the operations root with the relative task path, alias and `phases.implementation` binding `reviewer.implementation` and `implementer` individually as `{ host, instanceId }`. Every new run reads the line `Mid-task changes allowed` once, when it starts, and compares the table and `profiles.json` with that record under its value, before it starts an agent or writes in the task:
+
+  | Value | What a new run does |
+  | --- | --- |
+  | `none`, or no line | Stops when the alias, a host or a provider instance ID differs, when the record cannot be read, or when it is missing while replies are already stored |
+  | `hosts` | A role may have another host, and gets the ID that the same alias gives to that host. Everything else stops as with `none`, also another ID for a role whose host is the same |
+  | `hosts and account profile` | Compares nothing, and takes the table and `profiles.json` as they are |
+
+  Another value, or two lines, stops with `route`. With every value, an alias that is not registered, a host without an ID and a pairing that is not supported still stop the run. Moving the same alias between sources (`table`, `machine`) is allowed with every value and shows the new source. Unrelated edits to other profiles or unused hosts also pass.
+- **The record follows the change.** A run that goes on with something that differs from the record writes it again, whole, at its first action. So the record says what the last run used. When you change the value between two runs, the next run compares that record under the new value: a narrower one holds the task to the last run, and a wider one lets the next change through. One run with `hosts and account profile` also replaces a record that was lost or cannot be read.
+- **What the wider values no longer notice.** With `hosts`, the ID of a new host has nothing to be compared with the first time, so a wrong account there goes on with no stop. With `hosts and account profile`, so does a wrong name that is registered, a blank column after the default of your machine changed, or an alias that now has other accounts. Look at the profile name in the title and in the notifications of the run.
+- **No record for plan reviews.** `spartan-plan-review` resolves the profile once at entry, keeps no profile record between runs and does not read the line.
 
 ### Where the tasks live
 
@@ -248,13 +263,10 @@ While a run goes on, leave the task and the code alone. The one change allowed i
 | A review ends | Its entry in `## Review`, with the reviewer's text unchanged inside a code block. The `Verdict:` line, the metadata, the frozen limit if there is none yet, `## Next Action` and `## Next Handoff` |
 | A correction ends | `## Work Completed` and `## Evidence`, as the implementer reported them, the metadata, `## Next Action` and the handoff of the next review |
 | No other review fits, the reviewer returned `BLOCKED`, or the implementer could not finish the correction | The same record, with the task blocked for the human and the reason in `## Blockers` |
-| A correction stops half-way | The task blocked for the human, with the reason in `## Blockers` |
 
 Every other byte stays as it was. Each write goes to a temporary file in the same folder, which then takes the place of the task. Right before it, the workflow compares the task with the version it read, and stops if they differ. A crash in the middle of a write may leave a file named `.<file name>.<random id>.tmp` in that folder. The workflow never reads or removes it, because a name does not prove whose it is, and you can delete it.
 
 The implementer edits the task only in the closing round. A correction ends with a summary in a fixed form, `DONE` or `BLOCKED`, with the work and the evidence. Its labels start their lines, once each and in order, with nothing between the first two, and no other line of it starts with `SPARTAN-`. A summary in any other form blocks the task.
-
-Before it writes the task, the workflow keeps the state of the code, untracked files included, in `.spartan-t3code/NNNN-state.json` at the operations root, with the hashes of the task before and after that write. Only the workflow needs this file. After a crash, a task that is still the one before the write gets the write, a task that is already the one after it is left as it is, and with any other task the run stops. When a correction ends, that file also has the whole new text of the task, with what the implementer answered, so that the write can be made from the file alone. A round goes on after a stop or a crash only if every part of that state is there and still matches. A file in that place that the workflow did not write is left alone, and the run stops.
 
 ### The closing round
 
@@ -351,87 +363,72 @@ Each implementation reviewer's reply is kept unchanged in `.spartan-t3code/NNNN/
 
 ### When a run stops
 
-The result of the run and a desktop notification name the task, the handoff, the reason and the next step. A stop also ends an agent that is still working. After you deal with the cause, there are two ways on:
+The result of the run and a desktop notification name the task, the handoff, the reason and the next step. When an agent was at work, they also name its stage, the conversation that the run knew for it (not the one of an automatic second try that began after the run's last look) and what is on disk, and give the command of a new run if one is a part of the next step.
 
-1. **Start a new run** when a review is pending, or when neither the task nor the code changed since the workflow last wrote the task. After a stop in a correction, that last write is the block with the reason. So a commit that the correction made stays there, and undoing it is a change. After a stop in the closing round, the last write is the record of the approval, so a commit of that round is a change until you undo it.
-2. **Finish the round by hand** when one of them changed, or when the task is blocked for a decision of yours. Finish the corrections in the code and note them in `## Work Completed` and `## Evidence`. Clear the block: `status: active`, and "None." in `## Blockers`. Issue the handoff of the next review, in the frontmatter and in `## Next Handoff`, and start a new run. After an approval there is no other review: complete the task yourself, or issue the work that is left.
+**A run ends in one way.** When it stops in a stage, when you cancel it or when T3 Code goes down, the run ends its agent. After a reviewer or an implementer that had started, it pauses 15 seconds. Then it compares the code, the task and the stored replies with what was there before the stage, and tells you what changed. It writes nothing in the task and starts no other agent. It does not confirm that the agent ended, so look at the conversation before you go on.
 
-A stop in the middle of a correction blocks the task, once the agent has ended, except when one of the checks below fails after a crash or in a new run. Process cleanup varies by host: Codex shares an `app-server` across conversations while T3 Code is up, so stopping a review uses a 15-second pause; T3 Code keeps an idle Claude Code process for about two minutes after its turn, so the notification of a stop in a correction or in the closing round takes a few minutes. With T3 Code 0.1.18 up, an idle Antigravity process stays open for 30 minutes, so after a stop or cancellation the workflow settles that interrupted stage's thread (`t3 thread settle`) once T3 Code shows its turn has ended, and checks for up to one minute that no process remains. That usually finishes in seconds and leaves a resumable stop. Process checks, not the command's reply, decide the outcome: an ordinary refusal or command failure still leaves a resumable stop if the process exits within that minute, whereas a process still running at the deadline leaves the task blocked until you check it. An explicit refusal about running background work, or an unclassified refusal, is recorded in `.spartan-t3code/NNNN-state.json` so no restart or new run starts another implementer even after the agent process exits; after a correction block, finish by hand (way 2), and after a closing round or a crash before the block write, check T3 Code, finish the round by hand and move `.spartan-t3code/NNNN-state.json` away. Normal success never waits for an agent process to exit; because an earlier completed Antigravity process can stay idle for 30 minutes, a new run after a second correction or a closing cancellation may wait about five minutes for that earlier process and stop with `crash-unconfirmed` until it exits. The next run that you start takes up the correction only if all of this is true:
+**A new run starts from the task and the stored replies.** Nothing tells it what an earlier run was doing. It makes a pending review, or records the reply that is already stored for it, with no other review. An implementer starts only in the run that recorded the review before it, so a new run never starts one for a correction that is open or for an approval that is already recorded.
 
-- `## Blockers` has nothing but the workflow's own stop.
-- The task did not change since the stop.
-- The project is as it was at the stop, untracked files included.
+After you deal with the cause, an implementation review goes on by where it stopped:
 
-Otherwise the run says which condition is missing, and you finish the round by hand. The implementer is told that half-made edits may be there. Taking up a correction gives no permission: if the agent asks for the same approval, the run stops again. The workflow never clears a block that asks for a decision, one where it could not confirm the end of the agent, or one that it left because its own kept state was not whole. When the implementer answered `BLOCKED`, or with a summary that is not valid, the block asks for your decision, even if the run also stopped for a reason of its own.
+| Where the run stopped | What is on disk | What you do |
+| --- | --- | --- |
+| Before any agent | The run wrote nothing | Correct what the notification names, and start a new run |
+| In a review | The task has its pending review, and no reply is stored | Check that the conversation ended, and start a new run. It reviews again |
+| After the reply was stored | The reply, and the task with its pending review | Start a new run. It records the reply |
+| In a correction, also before its agent started | The review is recorded. The task is active and has no handoff. The code may have a part of the corrections | Check that the implementer's conversation ended and read its answer. Then finish the round by hand, and start a new run, which reviews. Before that, a new run stops with `unfinished` |
+| After a correction that reached the task | The task has the handoff of the next review | Start a new run |
+| The implementer answered `BLOCKED`, or with a summary that is not valid | The task is blocked with the reason | Decide, finish the round by hand and start a new run |
+| In the closing round | The approval is recorded. Its closing handoff is pending, or the task is as the implementer left it | Check that the conversation ended and read the task. Start the pending handoff by hand in the implementer, or complete the task yourself. No new run is needed |
 
-In the table, "way 1 or 2" is the choice between the two ways above, and "way 2" is always the second one.
+**Finish the round by hand** means:
+
+1. Look at the changes in the code, and finish the corrections: in the same conversation, with an implementer that you start on the task, or yourself.
+2. Note them in `## Work Completed` and `## Evidence`.
+3. If the task is blocked, clear the block: `status: active`, and "None." in `## Blockers`. The workflow never clears one.
+4. Issue the handoff of the next review, in the frontmatter and in `## Next Handoff`. After an approval there is no other review: complete the task, or issue the work that is left.
+
+The table of codes says what to do about the cause. Then go on as above.
 
 | Code | Why | What to do |
 | --- | --- | --- |
 | `settings` | The input, a local setting or a folder is wrong, a path is not absolute, or "Continue threads after restarts" is on or cannot be read | Correct it, or turn that setting off |
-| `route` | The `## Agent hosts` table is missing or invalid, has incomplete or mixed `Account profile` cells, binds an unsupported host or pairing, uses an unrecognized model vendor on `Antigravity`, or pairs two routes from the same vendor | Correct the table |
+| `route` | The `## Agent hosts` table is missing or invalid, has incomplete or mixed `Account profile` cells, binds an unsupported host or pairing, uses an unrecognized model vendor on `Antigravity`, or pairs two routes from the same vendor. Or the line `Mid-task changes allowed` has another value or is there twice | Correct the table or the line |
 | `account-profile` | `~/.spartan-account-profiles/profiles.json` is missing, unreadable, malformed, has duplicate keys or has an unsupported top-level key; the selected alias is not registered; an active host (`Codex`, `Claude Code` or `Antigravity`) is missing from that profile; or both active roles share the same provider instance ID | Correct the registry or the selected profile name, then start a new run |
-| `account-profile-changed` | The task is already bound to another alias, different role hosts or different required provider mappings, or `.spartan-t3code/NNNN-account-profile.json` is invalid, has duplicate keys, belongs to another task path or is missing alongside existing workflow state, run metadata or replies | Restore the original alias, host bindings and required mappings before starting a new run, or reconcile and finish the round by hand (way 2) |
-| `task` | The task is not an active implementation task | Check `status` and `task_type`. If the task is blocked, way 2 |
+| `account-profile-changed` | The last run of the task used another alias, another host or another provider instance ID, and the line `Mid-task changes allowed` does not allow that change. Or `.spartan-t3code/NNNN-account-profile.json` is invalid, has duplicate keys, belongs to another task path or is missing while replies are already stored | Put back the alias, the hosts and the IDs, or allow the change with that line, and start a new run |
+| `task` | The task is not an active implementation task | Check `status` and `task_type`. If the task is blocked, decide and finish the round by hand |
 | `entries` | A Review heading, a limit record or the frontmatter cannot be read, contradicts the others, or an earlier one is gone | Correct or restore it by hand |
 | `handoff` | The pending handoff is not a review, its copies disagree, a line of it is not in its form or is there twice, or an accepted handoff is still in the task | Correct the handoff |
-| `state` | The task and the stored replies disagree, nothing is left to do, or another file has the place of the kept state | Put them in agreement, or move that file away, and start a new run. If nothing is left to do, no run is needed |
+| `state` | The task and the stored replies disagree, or nothing is left for the workflow, as after an approval that an earlier run recorded | Put them in agreement and start a new run. If nothing is left, no run is needed: a closing handoff that is still pending is yours to start |
 | `confirmation` | The task records a limit change that this run did not confirm | Start with `confirmedLimit`, if the change is yours |
 | `limit-changed` | A limit change was added while the run was going on | Start with the new `confirmedLimit`, if it is yours |
-| `limit-reached` | No other review fits. No arbiter is used for the implementation | Accept the task, end it, or allow more reviews: record the limit change, then way 2 if no review is pending, and start the new run with that limit as `confirmedLimit` |
-| `blocked` | The reviewer returned `BLOCKED`, which is recorded and not counted, or the implementer needs a decision of yours. It may have found a text that tries to change a fact of the round | Decide what blocks it, then way 2 |
-| `task-changed` | Another hand changed the task, and the workflow wrote nothing in it | Look at what changed, then way 1 or 2 |
-| `resume` | A round cannot go on from where it stopped. The message names the missing condition | Do what the message asks, such as moving a file away, then way 1 or 2 |
+| `limit-reached` | No other review fits. No arbiter is used for the implementation | Accept the task, end it, or allow more reviews: record the limit change, finish the round by hand if no review is pending, and start the new run with that limit as `confirmedLimit` |
+| `blocked` | The reviewer returned `BLOCKED`, which is recorded and not counted, or the implementer needs a decision of yours. It may have found a text that tries to change a fact of the round | Decide what blocks it, and finish the round by hand |
+| `task-changed` | Another hand changed the task, and the workflow wrote nothing in it | Look at what changed |
 | `copy` | The reviewer's copy could not be made | Correct its folder |
 | `reply-refused` | The reply does not end with the three expected lines, or names another handoff or route | Read the kept reply |
 | `original-changed` | The task, the code, the index or a ref changed during a review | Undo or keep the change, and start a new run. It uses the stored reply, if there is one |
 | `copy-changed` | A file under review changed in the reviewer's copy | Check whether a test rewrites it |
-| `unfinished` | The summary of a correction is not valid, or the closing round did not end in one of its three ways | Read the thread, then way 2 |
-| `refs-changed` | `HEAD` or a Git ref changed during an implementer's round | Look at the commits and the refs, then way 1 or 2 |
-| `request` | An agent asked for an approval or an answer, also when T3 Code says that it ended. Nobody answered | Read it in the thread, and allow it in advance or do it yourself. Then way 1 or 2 |
-| `mode` | The thread used a different provider instance, permission mode or model than expected, or Auto is not available | Check the thread and the account, then way 1 or 2 |
-| `second-try` | The agent's turn died and T3 Code tried again by itself | Check what each try changed, then way 1 or 2 |
-| `agent-failed` | A usage limit, a time limit or another failure of the agent | Read the thread, then way 1 or 2 |
-| `interrupted` | T3 Code went down with an agent at work, and its result was not saved | Read the agent's conversation and deal with what it asks, then way 1 or 2 |
-| `crash-unconfirmed` | T3 Code went down, or an earlier run is gone, and the end of the earlier agent cannot be confirmed | Check its processes yourself. When the message says that no new run can go on, finish the round by hand, as below |
-| `unexpected` | Anything else, such as T3 Code not answering, or not showing the step, the thread, the tries or the open requests of an agent, whose answer is then not used | Read the run's steps, then way 1 or 2 |
+| `unfinished` | The corrections of a review that an earlier run recorded are not finished, the summary of a correction is not valid, or the closing round did not end in one of its three ways | Read the thread, the task and the code |
+| `refs-changed` | `HEAD` or a Git ref changed during an implementer's round | Look at the commits and the refs |
+| `request` | An agent asked for an approval or an answer, also when T3 Code says that it ended. Nobody answered | Read it in the thread, and allow it in advance or do it yourself |
+| `mode` | The thread used a different provider instance, permission mode or model than expected, or Auto is not available | Check the thread and the account |
+| `second-try` | The agent's turn died and T3 Code tried again by itself | Check what each try changed |
+| `agent-failed` | A usage limit, a time limit or another failure of the agent | Read the thread, and wait until the cause is gone |
+| `interrupted` | T3 Code went down during the run | Read the conversation that the notification names, and check the task |
+| `unexpected` | Anything else, such as T3 Code not answering, or not showing the step, the thread, the tries or the open requests of an agent, whose answer is then not used | Read the run's steps |
 
 ### When T3 Code goes down
 
-Only open T3 Code again. What the run does then depends on whether an agent was at work, which means that the run had begun to start it and had not saved its result yet.
+Only open T3 Code again. As a background service, it comes back by itself. The run then ends its agent, writes nothing more, starts no other agent and stops with `interrupted`, also when no agent was at work, unless its own end was already saved, such as the record of a `BLOCKED` review or the last notification: then it keeps that result. When it was already ending a stage that had stopped for another reason, it stops with `interrupted` too, and names that reason. An agent that T3 Code had not started yet does not start any more. Only a run that had not done anything yet begins as if nothing had happened.
 
-- **No agent was at work.** The same run makes the write that the crash cut, if there is one, and goes on.
-- **An agent was at work.** The same run stops the agent, blocks the task if it was a correction, tells you, and ends with `interrupted`. It never starts another agent, and it never uses an answer that it had not saved. An agent that T3 Code had not started yet does not start any more.
+The notification says which agent was at work, the conversation of T3 Code that the run knew for it, what changed on disk and how to go on. A write that was going on is whole or was not made. Read the conversation first: the agent may have answered, even `BLOCKED`, or asked for something, and the workflow did not use that. Then go on [by where the run stopped](#when-a-run-stops). If the run itself is gone and told you nothing, read the last conversation of its agents and the task, and go on in the same way.
 
-The notification says which agent was interrupted, in which conversation of T3 Code, and the command that starts a new run. Read that conversation first: the agent may have answered, even `BLOCKED`, or asked for something, and the workflow did not use that. The new run makes the round again from its beginning: a review in a clean copy, a correction whose implementer is told that half-made edits may be there, or the closing round. A result that was already saved is used: a stored review is recorded and not made again, and the end of a correction is written in the task.
-
-A closing round that had already changed the task is not made again. The workflow did not check how it left the task, so read the task, and finish it by hand if something is missing.
-
-The run writes nothing, in the task or in its own state, and starts no agent until these checks pass, in this order. A new run that goes on from an earlier one makes them too, also when what comes next is only a review:
-
-1. The limit is confirmed. A run confirms it once, when it starts.
-2. The earlier agent and its processes have ended. When T3 Code does not show the agent's run or its step, nothing proves that, and the check fails. It fails too when T3 Code does not show how many tries the agent had, shows none or more than two, or shows two without the thread of the second one. For a new run, that agent is the bound implementer of the earlier run, in a correction or in the closing round. The end of an earlier run's reviewer is not checked, as below.
-3. The restart setting is off.
-
-When one of them fails, the run stops, starts no agent and writes nothing at all, so that it does not compete with an agent that may still be there. A correction then stays half-way in the task: active, with no handoff. The message says which check failed, what to do, and that the corrections are half-way. Until you deal with the cause, each new run says the same. After that, a new run goes on from the right place.
-
-What T3 Code does not show will not show later either. That is so when T3 Code went down right after the run of an implementer was made and before that agent started, and in some crashes in the moment of its start. Then no new run can go on with that round, and the message says so. Finish it by hand:
-
-1. Check in T3 Code that no agent is at work.
-2. Finish the corrections or the closing round from the task file, and issue the next handoff if there is one.
-3. Move `.spartan-t3code/NNNN-state.json` away, because it still names the earlier run. After corrections, a new run then goes on with the next review.
-
-When the checks pass, a run that was interrupted also compares `HEAD` and the refs with those from the beginning of the round, and its message says if they moved.
-
-If the run itself is gone and told you nothing, read the last conversation of its agents and start a new run, which goes on in the same way. In a correction, it stops with `refs-changed` when `HEAD` or a ref moved. Nothing tells the workflow who made an edit, so one that you made meanwhile goes to the next review with the corrections.
-
-**If the run was gone during a review, stop the conversation of its reviewer in T3 Code before you start the new run.** The new run does not check that this reviewer ended, in the first review or in a later one. It tells it to stop only when the kept state names its run, and there is no state before the first review is recorded. The new run clears the copy, makes it again and starts another reviewer, so an earlier one that is still at work shares that copy with it. The answer of the earlier one is never used, and it cannot write to the original. If it changes a file under review, the check at the end of the new review shows the change, and the run stops with `copy-changed`. A new or ignored file that it makes in the copy is not checked. Do the same when a run stopped with `crash-unconfirmed` in a review.
-
-The state that the workflow keeps for this is `.spartan-t3code/NNNN-state.json`, at the operations root. It is used only when it is whole. If any of its fields is missing or not valid, the run stops with `resume` and says which one. That also holds before a review, because the state tells which earlier run may still have an agent. There, once you have checked that no agent is left, move the file away, and a new run goes on from the task and its stored replies. When a run cannot go on, its message says what to do.
+**Before a new run reviews again, check that the conversation of the earlier reviewer has ended.** The new run clears the copy and makes it again, so an earlier reviewer that is still at work would share it. The answer of the earlier one is never used. If it changes a file under review, the new run stops with `copy-changed`. A new or ignored file that it makes in the copy is not checked.
 
 ### The restart setting
 
-The run looks at "Continue threads after restarts" when it starts, and again after T3 Code went down, before it goes on. It stops with `settings` when the setting is on, for all projects or for any single one, and when it cannot be read safely. If that happens after a crash, T3 Code may already have resumed the earlier agent, so check its thread. Turning the setting on while a run goes on shows only after a crash.
+The run looks at "Continue threads after restarts" when it starts. It stops with `settings` when the setting is on, for all projects or for any single one, and when it cannot be read safely. Turning the setting on while a run goes on is not noticed. A server that has just started may not have its record yet, and then the run looks again, up to five times. If T3 Code goes down between two looks, the run stops with `interrupted`. A run that stops here has prepared nothing: it has not made the folder of the review copy or read the task, so its title is only `sp-0002`.
 
 T3 Code 0.1.18 has no command that shows this setting. The workflow reads `userdata/settings.json` in T3 Code's data folder, `~/.t3` or the one in `T3CODE_HOME`. The server saves the setting there and reads it again at each start. A setting that was never changed is not in the file, and counts as on, which is the default. Beside it, `server-runtime.json` must name the server that runs the workflow. So the run also stops when T3 Code was started with `--base-dir`, or when it has an administrator's policy, which can replace the setting.
 
@@ -439,11 +436,11 @@ T3 Code 0.1.18 has no command that shows this setting. The workflow reads `userd
 
 Checked after each review: that `HEAD`, the refs, the index, the files, the task and the stored replies of the original are as they were, and that no file under review changed in the copy. Checked after each round of the implementer: that `HEAD`, the refs and the stored replies did not change. After a correction, also that the task did not change. After the closing round, that nothing but the task changed, and that the task ended in one of the three ways above.
 
-A round that ends in any other way, such as a stop, a failure or a run that you cancel, still gets the check of `HEAD` and the refs, and the notification says if they changed. For the bound implementer, the check comes after its end, or the notification says that its end was not confirmed. When you cancel a run right after T3 Code came back, the notification may say that nothing was left to compare with. When you cancel a run that may have opened a round, and the task cannot be looked at, the notification says that.
+A stage that ends in any other way, such as a stop, a failure or a run that you cancel, is compared too: the code, `HEAD` and the refs, the task and the stored replies, after a pause of 15 seconds. The notification says what changed. The workflow does not confirm that the agent ended, so a change that comes after the pause is not told. When you cancel a run right after T3 Code came back, or when a file cannot be read, the notification says that nothing could be compared. In the first case the stage is not known any more, so it names the last agent that the run started and its conversation, or says what T3 Code did not show.
 
 When no handoff is pending, `## Next Handoff` names none. It holds a code block only if a line before the first one begins with `Non-binding suggestion`, and no block opens this same task, whatever the spaces, the case, the quotes or a `./` before its path. When one is pending, its two blocks agree with the frontmatter. The prompt of a handoff that was already accepted stays nowhere in the task, not even in a code block, except as a quote in `## Review` or with four or more spaces before it.
 
-An approval closes the review of the implementation. A new run after it starts only the closing round, and only when the task and the project are exactly as the workflow left them.
+An approval closes the review of the implementation. Only the run that recorded it starts the closing round. A new run after it starts nothing.
 
 The reviewer's copy has every file of the checkout. The copied task is in a folder of its own there, `.spartan-ops`, or `.spartan-ops-2` and so on when the project already has that name. In that copy, a symbolic link that leads back to the checkout, the operations root or the Git directory leads to the same place in the copy instead. If Git tracks that link, the copy shows it as changed. Links to any other place stay as they are, and so do links to a folder that contains the original.
 
@@ -454,7 +451,7 @@ Not shown by those checks:
 - Who made a change. A fetch that brings news, or a commit in another worktree of the repository, also stops the run. An edit of the code that you make during a correction looks like the implementer's.
 - The loss of the newest Review entry before a run starts, when no stored reply shows it. Every other lost entry leaves a gap.
 - Whether what the implementer reports about its corrections is true, or whether a criterion that it checked is really met.
-- Whether the code changed between the end of a run and the next one, when the task waits for a review or for the record of a stored reply.
+- Whether the code changed between the end of a run and the next one. A stored reply is recorded even so.
 - What an agent asked for or answered right before T3 Code went down. The run only tells you which conversation to read.
 - When a limit change was written. If you add one after a run stopped with a stored reply that is not recorded yet, make it apply from a later review than that one.
 - Whether the verdict is right, whether the reviewer really was the model it names beyond what T3 Code reports, and whether the corrections are good. The next review judges the corrections.

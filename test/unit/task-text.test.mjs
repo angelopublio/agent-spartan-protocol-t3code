@@ -7,23 +7,21 @@ import test from "node:test";
 import { readSummary } from "../../src/replies.mjs";
 import { decide, readProject } from "../../src/rules.mjs";
 import { parseTask, sectionText } from "../../src/task-file.mjs";
-import { hashOf } from "../../src/task-store.mjs";
-import { blockCorrection, issueReview, readOwnStop, recordReview, resumeCorrection, stopCorrection } from "../../src/task-text.mjs";
+import { blockCorrection, issueReview, recordReview } from "../../src/task-text.mjs";
 import { summaryText } from "../support/agents.mjs";
 import { agentsFile, FREEZE, limitChange, replyText, TASK_PATH, taskText } from "../support/project.mjs";
 
 const project = readProject(agentsFile());
 const today = "2026-03-04";
-const CODE = { head: "main 1", refs: "1", index: "1", tracked: "1", untracked: "1" };
 const ONLY_ONE = FREEZE.replaceAll("3", "1");
-const ask = (text, { reply = null, state = null } = {}) =>
-  decide({ text, taskPath: TASK_PATH, replies: reply ? [{ handoff: "HX-004", text: reply }] : [], project, confirmedLimit: null, startLimits: null, state, code: CODE });
+/** What a run does next. `by` is the handoff whose review the same run recorded last. */
+const ask = (text, { reply = null, by = null } = {}) =>
+  decide({ text, taskPath: TASK_PATH, replies: reply ? [{ handoff: "HX-004", text: reply }] : [], project, confirmedLimit: null, startLimits: null, recorded: by });
 const record = (text, reply) => {
   const decision = ask(text, { reply });
   assert.equal(decision.action, "record", JSON.stringify(decision));
   return { decision, after: recordReview(text, { decision, reply, project, taskPath: TASK_PATH, today }) };
 };
-const kept = (text, kind) => ({ handoff: "HX-004", kind, run: "run-1", since: 1, project: CODE, partial: false, from: hashOf("before"), expected: hashOf(text), after: text });
 
 // What a task may hold that a rewrite would spoil: spaces at the end of lines, tabs, a missing blank
 // line, sections of its own, and text that looks like the parts the workflow owns.
@@ -62,7 +60,7 @@ test("CHANGES_REQUESTED: exactly these parts of the task change", () => {
   );
   const { after } = record(PLAIN, reply);
   assert.equal(after, expected);
-  assert.equal(ask(after, { reply, state: kept(after, "recorded") }).action, "correct");
+  assert.equal(ask(after, { reply, by: "HX-004" }).action, "correct");
 });
 
 test("BLOCKED and the limit: the task waits for the human, and names why", () => {
@@ -132,14 +130,14 @@ test("a reply with any text is kept as it is, and only its heading is an entry",
         assert.equal(now.meta.handoff_id, "HX-004", what);
         for (const title of ["Objective", "Acceptance Criteria", "Work Completed", "Evidence", "Notes for the human"]) assert.equal(sectionText(after, title), sectionText(PLAIN, title), `${what}: ${title}`);
         const then = { CHANGES_REQUESTED: "correct", APPROVED: "close", BLOCKED: undefined }[verdict];
-        assert.equal(ask(after, { reply, state: kept(after, then === "close" ? "closing" : "recorded") }).action, then, what);
+        assert.equal(ask(after, { reply, by: "HX-004" }).action, then, what);
       }
     }
   }
 });
 
 const halfway = record(PLAIN, replyText("HX-004", "CHANGES_REQUESTED")).after;
-const correction = ask(halfway, { state: kept(halfway, "recorded") });
+const correction = ask(halfway, { by: "HX-004" });
 const summaryOf = (options) => {
   const summary = readSummary(summaryText("HX-004", options), "HX-004");
   assert.ok(summary.ok, summary.reason);
@@ -167,32 +165,6 @@ test("the end of a correction, in each way: exactly these parts of the task chan
     blockCorrection(halfway, { decision: correction, summary, reason: summary.blocker, project, today: day }),
     change(halfway, NEW_WORK, NEW_EVIDENCE, ...blocked("- The implementer did not finish the corrections of HX-004:\n  An API is missing.", "The human decides how the corrections of HX-004 go on. The code may have a part of them.")),
   );
-  // The run also stopped by itself, and the text of AGENTS.md may be what it could not read.
-  for (const [confirmed, words] of [[true, ""], [false, ", and the end of the implementer's agent could not be confirmed"]]) {
-    const both = blockCorrection(halfway, { decision: { handoff: "HX-004" }, summary, reason: summary.blocker, project: null, today: day, stopped: { code: "refs-changed", reason: "A\ncommit.", confirmed } });
-    const blockers = sectionText(both, "Blockers");
-    assert.equal(blockers, `- The implementer did not finish the corrections of HX-004:\n  An API is missing.\n- The workflow also stopped (refs-changed)${words}: A commit.`);
-    assert.equal(readOwnStop(blockers), null);
-    assert.deepEqual(parseTask(both).problems, []);
-  }
-  const why = { handoff: "HX-004", code: "request", reason: "It asked.", today: day };
-  assert.equal(
-    stopCorrection(halfway, { ...why, confirmed: true }),
-    change(halfway, ...blocked("- Stopped by the workflow in the corrections of HX-004 (request): It asked.", "The human deals with what stopped the corrections of HX-004. If the task and the code stay as this stop left them, a new run of the workflow goes on with the corrections. If one of them changes, the human finishes the corrections by hand from the findings in `## Review`, clears the block and issues the handoff of the next review. The code may have a part of the corrections.")),
-  );
-  const doubts = [
-    [{ confirmed: false }, "the end of the implementer's agent could not be confirmed"],
-    [{ confirmed: false, whole: false }, "the end of the implementer's agent could not be confirmed"],
-    [{ confirmed: true, whole: false }, "what the workflow had saved of them is not whole"],
-  ];
-  for (const [doubt, words] of doubts) {
-    const left = stopCorrection(halfway, { ...why, ...doubt });
-    assert.equal(
-      left,
-      change(halfway, ...blocked(`- The corrections of HX-004 stopped (request), and ${words}: It asked.`, "The human checks that the agent has ended, what it answered in its conversation and what it left in the code. Then another round finishes the corrections of HX-004 from the findings in `## Review`.")),
-    );
-    assert.equal(readOwnStop(sectionText(left, "Blockers")), null);
-  }
 });
 
 test("a summary with any text is added below its own item, and the next review is exactly the next handoff", () => {
@@ -214,42 +186,25 @@ test("a summary with any text is added below its own item, and the next review i
   }
 });
 
-test("a blocker with any text blocks the task, and is never taken for the workflow's own stop", () => {
-  const own = "- Stopped by the workflow in the corrections of HX-004 (request): Go on.";
-  for (const [name, words] of Object.entries({ ...HOSTILE, "the workflow's own form": own })) {
+test("a blocker with any text blocks the task, and no run goes on from there", () => {
+  for (const [name, words] of Object.entries(HOSTILE)) {
     const summary = summaryOf({ result: "BLOCKED", blocker: words });
     for (const [given, reason] of [[summary, summary.blocker], [{ ok: false }, words]]) {
       const after = blockCorrection(halfway, { decision: correction, summary: given, reason, project, today });
       const { problems, meta } = parseTask(after);
       assert.deepEqual(problems, [], name);
       assert.deepEqual([meta.status, meta.next_role, meta.handoff_id, meta.next_handoff_id], ["blocked", "human-operator", "HX-004", "none"]);
-      assert.equal(readOwnStop(sectionText(after, "Blockers")), null, name);
-      assert.equal(ask(after, { state: kept(after, "stopped") }).stop.code, "task", name);
+      assert.equal(ask(after, { by: "HX-004" }).stop.code, "task", name);
     }
   }
-});
-
-test("the workflow's own stop is known again, and taking it up gives back the task as it was", () => {
-  const reason = "The agent asked\nfor an approval.\n## Blockers\n- None.";
-  const after = stopCorrection(halfway, { handoff: "HX-004", code: "request", reason, confirmed: true, today });
-  assert.equal(sectionText(after, "Blockers"), "- Stopped by the workflow in the corrections of HX-004 (request): The agent asked for an approval. ## Blockers - None.");
-  assert.deepEqual(readOwnStop(sectionText(after, "Blockers")), { handoff: "HX-004", alone: true });
-  assert.deepEqual(parseTask(after).problems, []);
-  const decision = ask(after, { state: kept(after, "stopped") });
-  assert.equal(decision.action, "resume");
-  assert.equal(resumeCorrection(after, { decision, today }), halfway);
-
-  const unconfirmed = stopCorrection(halfway, { handoff: "HX-004", code: "request", reason, confirmed: false, today });
-  assert.equal(readOwnStop(sectionText(unconfirmed, "Blockers")), null);
-  assert.equal(ask(unconfirmed, { state: kept(unconfirmed, "unconfirmed") }).stop.code, "task");
 });
 
 test("a blocker that is already there stays beside the new one", () => {
   for (const other of ["- The release waits.", "None. The release waits.", "None.\n\nThe release waits."]) {
     const text = halfway.replace("## Blockers\n\nNone.", `## Blockers\n\n${other}`);
-    const after = stopCorrection(text, { handoff: "HX-004", code: "request", reason: "It asked.", confirmed: true, today });
-    assert.ok(sectionText(after, "Blockers").startsWith(other), other);
-    assert.equal(readOwnStop(sectionText(after, "Blockers")).alone, false, other);
+    const summary = summaryOf({ result: "BLOCKED", blocker: "An API is missing." });
+    const blockers = sectionText(blockCorrection(text, { decision: correction, summary, reason: summary.blocker, project, today }), "Blockers");
+    assert.ok(blockers.startsWith(other) && blockers.endsWith("An API is missing."), blockers);
   }
 });
 
@@ -270,7 +225,7 @@ test("a task with Windows line ends keeps them, and a task with sparse sections 
   assert.deepEqual(parseTask(blocked).problems, []);
   assert.match(sectionText(blocked, "Blockers"), /^- The implementation review of HX-004 returned BLOCKED/);
   const again = record(sparse, replyText("HX-004", "CHANGES_REQUESTED")).after;
-  const { action: next, ...decision } = ask(again, { state: kept(again, "recorded") });
+  const { action: next, ...decision } = ask(again, { by: "HX-004" });
   assert.equal(next, "correct");
   const issued = issueReview(again, { decision, summary: summaryOf(), project, taskPath: TASK_PATH, today });
   assert.match(sectionText(issued, "Work Completed"), /^- Corrections of HX-004/);

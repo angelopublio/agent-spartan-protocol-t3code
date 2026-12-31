@@ -5,7 +5,7 @@
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 
-import { CORRECTED, writeWhole } from "./project.mjs";
+import { CORRECTED, envelope, writeWhole } from "./project.mjs";
 
 /**
  * @param {object} options
@@ -86,3 +86,10 @@ export function complete(text, handoff) {
 export function setFields(text, fields) {
   return Object.entries(fields).reduce((now, [name, value]) => now.replace(new RegExp(`^${name}: .*$`, "m"), `${name}: ${value}`), text);
 }
+
+/** The task as a person leaves it after they finished a correction by hand, with the handoff of the next review. */
+export const finishByHand = (handoff) => (text) =>
+  setFields(text, { status: "active", phase: "reviewing", next_role: "reviewer", next_handoff_id: handoff })
+    .replace(/(## Work Completed\n\n)/, "$1- Corrected by hand.\n")
+    .replace(/(## Blockers\n\n)[\s\S]*?(\n\n## Next Action)/, "$1None.$2")
+    .replace(/(## Next Handoff\n\n)[\s\S]*$/, (_, start) => `${start}${envelope(handoff)}\n`);

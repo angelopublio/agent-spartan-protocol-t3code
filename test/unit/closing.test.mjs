@@ -5,22 +5,20 @@ import assert from "node:assert/strict";
 import test, { describe } from "node:test";
 
 import { checkClosed, decide, readProject } from "../../src/rules.mjs";
-import { hashOf } from "../../src/task-store.mjs";
 import { recordReview } from "../../src/task-text.mjs";
 import { complete, setFields } from "../support/agents.mjs";
 import { addDecision, agentsFile, envelope, replyText, TASK_PATH, taskText } from "../support/project.mjs";
 
 const project = readProject(agentsFile());
-const CODE = { head: "main 1", refs: "1", index: "1", tracked: "1", untracked: "1" };
 const APPROVAL = replyText("HX-004", "APPROVED");
-const ask = (text, state = null) =>
-  decide({ text, taskPath: TASK_PATH, replies: [{ handoff: "HX-004", text: APPROVAL }], project, confirmedLimit: null, startLimits: null, state, code: CODE });
+const ask = (text, recorded = null) =>
+  decide({ text, taskPath: TASK_PATH, replies: [{ handoff: "HX-004", text: APPROVAL }], project, confirmedLimit: null, startLimits: null, recorded });
 
 /** The task after the approval was recorded, and the decision that starts its closing round. */
 function approvedTask(task) {
   const text = typeof task === "string" ? task : taskText(task);
   const before = recordReview(text, { decision: ask(text), reply: APPROVAL, project, taskPath: TASK_PATH, today: "2026-01-03" });
-  const decision = ask(before, { handoff: "HX-004", kind: "closing", run: "run-1", since: 1, partial: false, project: CODE, from: hashOf("before"), expected: hashOf(before) });
+  const decision = ask(before, "HX-004");
   assert.equal(decision.action, "close", JSON.stringify(decision));
   return { before, decision, check: (after) => checkClosed({ before, after, decision, taskPath: TASK_PATH, host: "Claude Code" }) };
 }
@@ -298,9 +296,11 @@ test("every combination: only the exact three are accepted, and none leads a new
     assert.equal(result.outcome, right, `${JSON.stringify(state)}: ${result.reason}`);
     if (right) accepted[right] += 1;
 
-    // The new run gets the best state it could have, so that only the task can stop it.
-    const fresh = ask(text, { handoff: "HX-004", kind: "closing", run: "run-1", since: 1, partial: false, project: CODE, from: hashOf("before"), expected: hashOf(text) });
-    assert.ok(fresh.stop, `${JSON.stringify(state)}: a new run would ${fresh.action}`);
+    // Not even the run that recorded the approval would start another agent from there.
+    for (const by of [null, "HX-004"]) {
+      const fresh = ask(text, by);
+      assert.ok(fresh.stop, `${JSON.stringify(state)}: a run would ${fresh.action}`);
+    }
   }
   // Without a block, its permission and host change nothing.
   assert.deepEqual(accepted, { completed: 4, blocked: 4, work: 2 });

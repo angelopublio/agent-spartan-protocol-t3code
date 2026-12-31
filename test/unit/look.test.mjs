@@ -9,7 +9,7 @@ const LABEL = "HX-004 implementer 1 of 3";
 const ROUTE = { host: "Claude Code", model: "claude-opus-5" };
 
 /** One look at a run that T3 Code shows like this. */
-async function see({ status, result, requests, attempts, wrong, wrongInstance = false, hasThread, late, processes = async () => [] }) {
+async function see({ status, result, requests, attempts, wrong, wrongInstance = false, hasThread, late }) {
   const thread = {
     providerInstanceId: wrongInstance ? "secret-actual-id" : "claude-instance",
     model: wrong ? "another" : ROUTE.model,
@@ -21,7 +21,6 @@ async function see({ status, result, requests, attempts, wrong, wrongInstance = 
     now: () => (late ? 100 : 1),
     showRun: async () => ({ run: { status, result }, steps: [{ kind: "agent", name: LABEL, attempts, threadId: hasThread ? "thread-1" : null }] }),
     showThread: async () => ({ thread, messages: [] }),
-    agentProcesses: processes,
   };
   const setup = { command: "t3" };
   return look(
@@ -86,20 +85,4 @@ test("a wrong provider instance reports host, alias and expected/actual provider
   assert.match(stop.reason, /"alpha"/);
   assert.match(stop.reason, /secret-actual-id/);
   assert.match(stop.reason, /claude-instance/);
-});
-
-test("processes that cannot be read never hide what the thread shows", async () => {
-  const processes = async () => {
-    throw new Error("The list of processes failed.");
-  };
-  for (const [status, result] of [["running", null], ["paused", null], ["completed", { outcome: "done", reply: "Done." }]]) {
-    const shown = { status, result, requests: 0, attempts: 1, wrong: false, hasThread: true, late: false, processes };
-    for (const [change, code] of [[{ requests: 1 }, "request"], [{ requests: 1, wrong: true }, "request"], [{ wrong: true }, "mode"], [{ requests: null }, "unexpected"]]) {
-      const looked = await see({ ...shown, ...change });
-      assert.equal(looked.stop?.code, code, `${status} ${JSON.stringify(change)}: ${JSON.stringify(looked)}`);
-      assert.equal(looked.threadId, "thread-1");
-    }
-    // With nothing wrong in the thread, the look itself is the one that failed.
-    assert.deepEqual(await see(shown), { unreadable: "The list of processes failed." });
-  }
 });
